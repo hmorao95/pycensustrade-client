@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import hashlib  # Derives the on-disk cache filename from the request signature.
 import json  # Serialises the cache key and reads/writes cached JSON payloads.
+import logging  # Redacts the API key from urllib3's request logs.
 import os  # Reads the CENSUS_API_KEY environment variable as a key fallback.
 import re  # Validates YYYY-MM month strings.
 import sys  # Writes clean CLI error messages to stderr.
@@ -136,6 +137,48 @@ _HS_EXPORT_EXTRA = ("QTY_1_MO", "UNIT_QY1")
 
 # Numeric fields end in one of these suffixes (monthly and year-to-date values).
 _NUMERIC_SUFFIXES = ("_MO", "_YR")
+
+
+class _RedactKeyFilter(logging.Filter):
+    """
+    Remove registered API keys from log records.
+
+    At DEBUG level ``urllib3`` logs every request line, and the Census API
+    carries the key in the URL. This filter sits on the
+    ``urllib3.connectionpool`` logger and rewrites any record that contains a
+    registered key, replacing it with ``***``. Records are never dropped, so
+    applications keep their urllib3 debug output, minus the secret.
+    """
+
+    def __init__(self) -> None:
+        """Start with no registered keys."""
+        super().__init__()
+        self.secrets: set[str] = set()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """
+        Redact registered keys from a record's message.
+
+        Args:
+            record (logging.LogRecord): The record about to be emitted.
+
+        Returns:
+            bool: Always ``True``: the record is kept, only its text changes.
+        """
+        if self.secrets:
+            message = record.getMessage()
+            cleaned = message
+            for secret in self.secrets:
+                cleaned = cleaned.replace(secret, "***")
+            if cleaned != message:
+                # Freeze the cleaned text so later formatting cannot re-insert it.
+                record.msg, record.args = cleaned, ()
+        return True
+
+
+# One filter instance for the process; every key a client uses is registered on it.
+_URLLIB3_FILTER = _RedactKeyFilter()
+logging.getLogger("urllib3.connectionpool").addFilter(_URLLIB3_FILTER)
 
 
 def _redact(text: str, secret: str | None) -> str:
@@ -529,6 +572,9 @@ class CensusTrade:
                 "https://api.census.gov/data/key_signup.html."
             )
             raise ValueError(msg)
+        # Registered here rather than in __init__ so a key assigned after
+        # construction is covered too.
+        _URLLIB3_FILTER.secrets.add(self.api_key)
         return [("key", self.api_key)]
 
     @staticmethod

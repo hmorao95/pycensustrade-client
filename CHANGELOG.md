@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Security
+
+- The API key is now also removed from `urllib3`'s DEBUG request logs. A filter
+  on the `urllib3.connectionpool` logger replaces any registered key with `***`;
+  the records themselves are kept.
+
 ## [0.1.0] - 2026-10-26
 
 ### Added

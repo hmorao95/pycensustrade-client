@@ -42,7 +42,8 @@ You need a free Census API key: register at
 <https://api.census.gov/data/key_signup.html>. The wrapper reads it from the
 `CENSUS_API_KEY` environment variable or a constructor argument. The Census API
 carries the key in the request URL, so the wrapper removes it from every error
-message. It is never logged, written to disk or used in a cache filename.
+message and from `urllib3`'s debug request logs. It is never written to disk or
+used in a cache filename.
 
 ## Installation
 

@@ -8,6 +8,7 @@ every code path below :meth:`CensusTrade._request` runs for real.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 
@@ -316,6 +317,26 @@ def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
         ct.get_data("imports/hs", start="2024-01")
     assert _KEY not in str(info.value)
     assert info.value.__cause__ is None
+
+
+def test_urllib3_logs_never_reveal_the_key(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """urllib3's DEBUG request line is kept, with the key replaced."""
+    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct.get_data("imports/hs", start="2024-01")  # registers the key with the filter
+    log = logging.getLogger("urllib3.connectionpool")
+    with caplog.at_level(logging.DEBUG, logger="urllib3.connectionpool"):
+        log.debug(
+            '%s://%s "GET %s HTTP/1.1" 200',
+            "https",
+            "api.census.gov",
+            f"/data?get=X&key={_KEY}",
+        )
+        log.debug("Starting new HTTPS connection (%d): %s:%s", 1, "api.census.gov", 443)
+    assert _KEY not in caplog.text
+    assert "key=***" in caplog.text
+    assert "Starting new HTTPS connection (1)" in caplog.text
 
 
 def test_cache_serves_repeat_calls(tmp_path: Path) -> None:
