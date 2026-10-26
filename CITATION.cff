@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using these metadata."
+title: "census-trade-api"
+abstract: >-
+  A small Python wrapper for the U.S. Census Bureau international trade API:
+  monthly imports and exports by HS, NAICS and end-use code, with customs and
+  CIF values, freight charges, shipping weights and containerized shipments,
+  returned as tidy pandas DataFrames.
+type: software
+authors:
+  - family-names: "Morão"
+    given-names: "Hugo"
+    email: "132693995+hmorao95@users.noreply.github.com"
+version: "0.1.0"
+date-released: "2026-10-26"
+license: MIT
+repository-code: "https://github.com/hmorao95/census-trade-api"
+url: "https://github.com/hmorao95/census-trade-api"
+keywords:
+  - census
+  - international-trade
+  - imports
+  - exports
+  - freight
+  - api
+  - python
+references:
+  - type: data
+    title: "U.S. Census Bureau International Trade Data API"
+    authors:
+      - name: "U.S. Census Bureau"
+    url: "https://www.census.gov/data/developers/data-sets/international-trade.html"
+    notes: "Underlying U.S. merchandise trade statistics accessed through the Census API."

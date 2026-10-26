@@ -1,0 +1,153 @@
+# census-trade-api
+
+[![CI](https://github.com/hmorao95/census-trade-api/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/census-trade-api/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![Checked with mypy](https://img.shields.io/badge/mypy-checked-2a6db2.svg)](https://mypy-lang.org/)
+[![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+A small Python wrapper around the U.S. Census Bureau
+[international trade API](https://www.census.gov/data/developers/data-sets/international-trade.html).
+
+The Census publishes monthly U.S. merchandise trade by commodity, partner
+country and mode of transport. For imports it reports, for each flow:
+- the customs value, which excludes freight and insurance, so it is close to the
+  free-on-board value;
+- the import charges, the freight and insurance to the first U.S. port;
+- the CIF value;
+- the same values and the shipping weight for vessel, containerized-vessel and
+  air shipments.
+
+That makes it a direct source of freight costs and of origin against delivered
+prices, good by good and country by country. This wrapper handles the API's
+details:
+
+- Lists the supported endpoints (`imports/hs`, `exports/hs`, `imports/naics`,
+  `exports/naics`, `imports/enduse`, `exports/enduse`) and each endpoint's
+  variables.
+- Fetches monthly rows into a tidy `pandas` DataFrame: long ranges are split
+  into calendar-year requests, value, quantity, weight and charge fields become
+  numbers, and a parsed `date` column is added.
+- Drops regional groupings and totals on request, keeping individual partner
+  countries.
+- Adds freight and unit-value measures to import data: vessel FOB and CIF value
+  per kilogram, and containerized freight charges per kilogram and as a share of
+  value.
+- Exports to CSV, Excel, Parquet or JSON, from Python or the command line.
+- Caches raw responses on disk (24-hour time-to-live) and throttles requests.
+
+You need a free Census API key: register at
+<https://api.census.gov/data/key_signup.html>. The wrapper reads it from the
+`CENSUS_API_KEY` environment variable or a constructor argument. The Census API
+carries the key in the request URL, so the wrapper removes it from every error
+message. It is never logged, written to disk or used in a cache filename.
+
+## Installation
+
+```bash
+git clone https://github.com/hmorao95/census-trade-api.git
+cd census-trade-api
+uv sync
+```
+
+Set your key for the session.
+
+PowerShell:
+
+```powershell
+$env:CENSUS_API_KEY = "your-key"
+```
+
+macOS or Linux:
+
+```bash
+export CENSUS_API_KEY="your-key"
+```
+
+## Usage
+
+```python
+from census_trade import CensusTrade, add_freight_metrics
+
+ct = CensusTrade()  # reads CENSUS_API_KEY
+
+ct.endpoints()  # the six supported endpoints
+ct.variables("imports/hs")  # every variable of an endpoint
+
+# Monthly U.S. imports of green coffee (HS 0901.11), by partner country.
+coffee = ct.get_data(
+    "imports/hs",
+    commodity="090111",
+    level="HS6",
+    start="2014-01",
+    end="2024-12",
+    countries_only=True,  # drop groupings such as the EU and the total
+)
+
+# Freight per kg and as a share of value, origin (FOB) and delivered (CIF) unit values.
+coffee = add_freight_metrics(coffee)
+coffee[["date", "CTY_NAME", "vessel_fob_per_kg", "container_charge_per_kg"]]
+
+# One partner, chosen variables, written straight to a file.
+ct.to_csv(
+    "vietnam_coffee.csv",
+    "imports/hs",
+    variables=["CTY_NAME", "GEN_VAL_MO", "GEN_CHA_MO", "CNT_WGT_MO"],
+    commodity="090111",
+    level="HS6",
+    country="5520",  # Vietnam
+    start="2023-01",
+    end="2024-12",
+)
+```
+
+Any other predicate the API accepts can be passed through `predicates`, for
+example `predicates={"DISTRICT": "13"}`.
+
+## Command line
+
+```bash
+uv run census-trade endpoints
+uv run census-trade variables imports/hs
+uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-03 --countries-only
+uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2014-01 --end 2024-12
+uv run census-trade to-parquet coffee.parquet --endpoint imports/hs --commodity 090111 --level HS6
+```
+
+A bare filename is written under `outputs/`.
+
+## Variables worth knowing (imports)
+
+| Variable | Meaning |
+|---|---|
+| `GEN_VAL_MO` | General imports, customs value (excludes freight and insurance) |
+| `GEN_CHA_MO` | Import charges: freight and insurance to the first U.S. port |
+| `GEN_CIF_MO` | Customs value plus import charges |
+| `GEN_QY1_MO`, `UNIT_QY1` | Quantity and its unit (HS endpoints) |
+| `VES_VAL_MO`, `VES_CHA_MO`, `VES_WGT_MO` | Vessel shipments: value, charges, weight (kg) |
+| `CNT_VAL_MO`, `CNT_CHA_MO`, `CNT_WGT_MO` | Containerized-vessel shipments: value, charges, weight (kg) |
+| `AIR_VAL_MO`, `AIR_CHA_MO`, `AIR_WGT_MO` | Air shipments: value, charges, weight (kg) |
+| `CTY_CODE`, `CTY_NAME` | Partner country (four-digit Census code) |
+
+Export endpoints report `ALL_VAL_MO` (value at the U.S. port) and the vessel,
+container and air values and weights, without charges. Run `variables` for the
+full list.
+
+## Development
+
+See [AGENTS.md](AGENTS.md) for the quality gate (ruff, codespell, deptry,
+interrogate, strict mypy and pytest), which CI runs on every push. The tests use
+a fake HTTP session and never call the API.
+
+## Citation
+
+If you use this package, please cite it (see [CITATION.cff](CITATION.cff)):
+
+> Morão, H. (2026). *census-trade-api* (version 0.1.0). https://github.com/hmorao95/census-trade-api
+
+## License
+
+MIT. The trade statistics are published by the U.S. Census Bureau. This project
+is not affiliated with or endorsed by the Census Bureau.
