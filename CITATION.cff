@@ -11,7 +11,7 @@ authors:
   - family-names: "Morão"
     given-names: "Hugo"
     email: "132693995+hmorao95@users.noreply.github.com"
-version: "0.1.0"
+version: "0.1.1"
 date-released: "2026-10-26"
 license: MIT
 repository-code: "https://github.com/hmorao95/census-trade-api"

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-10-26
+
 ### Security
 
 - The API key is now also removed from `urllib3`'s DEBUG request logs. A filter
@@ -37,5 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   logged, written to disk or used in a cache filename, and it is removed from
   every error message, since the Census API carries it in the request URL.
 
-[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/hmorao95/census-trade-api/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hmorao95/census-trade-api/releases/tag/v0.1.0
