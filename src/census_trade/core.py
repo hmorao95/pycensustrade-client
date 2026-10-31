@@ -2446,6 +2446,58 @@ class _Cli:
         return f"Wrote {len(changed):,} new/revised rows -> {target}"
 
 
+#: CLI parameters that carry codes. python-fire parses each argument as a
+#: Python literal when it can, so the end-use code ``00000`` (green coffee) would
+#: arrive as the int ``0`` and ``2709,2710`` as the tuple ``(2709, 2710)``. Codes
+#: such as ``090111`` only survived because Python rejects them as int literals.
+_CODE_PARAMS = ("commodity", "country")
+
+
+def _code_text(value: str) -> str:
+    """
+    Return a code argument as typed, minus one pair of enclosing quotes.
+
+    This is the python-fire parse function for code parameters. Fire's own
+    parser would turn the text into a Python literal; this keeps it as text. The
+    usual Fire workaround of quoting a value (``--commodity '"00000"'``) keeps
+    working: one pair of matching quotes around the whole value is dropped.
+
+    Args:
+        value (str): The argument's raw command-line text.
+
+    Returns:
+        str: The code text.
+    """
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _keep_codes_as_text() -> None:
+    """
+    Make the CLI pass code arguments on exactly as typed.
+
+    Registers :func:`_code_text` as python-fire's parse function for each
+    parameter in :data:`_CODE_PARAMS`, on every command that takes one, so Fire
+    hands over the raw command-line text instead of a parsed literal and leading
+    zeros survive. Fire applies it however the value is given: ``--commodity
+    00000``, ``--commodity=00000`` or positionally, before or after other flags.
+    Fire stores the setting on the method itself, so calling this again is
+    harmless. :func:`main` calls it; tests that drive Fire directly call it too.
+    """
+    import inspect  # Finds the commands that take a code parameter.
+
+    import fire  # Imported lazily so the library does not load Fire.
+
+    for name in dir(_Cli):
+        command = getattr(_Cli, name)
+        if name.startswith("_") or not inspect.isfunction(command):
+            continue
+        params = inspect.signature(command).parameters
+        if codes := [code for code in _CODE_PARAMS if code in params]:
+            fire.decorators.SetParseFns(**dict.fromkeys(codes, _code_text))(command)
+
+
 def main() -> None:
     """
     Run the Fire-generated command-line interface.
@@ -2462,6 +2514,7 @@ def main() -> None:
     """
     import fire  # Imported lazily so the library does not load Fire.
 
+    _keep_codes_as_text()
     try:
         fire.Fire(_Cli, name="census-trade")
     except (ValueError, RuntimeError, KeyError) as exc:

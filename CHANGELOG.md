@@ -44,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - The filter also sits on `urllib3.util.retry`, which logs the full request URL
   (key included) when a request is retried or given up on.
 
+### Fixed
+
+- CLI: `--commodity` and `--country` reach the API exactly as typed. python-fire
+  parsed them as Python literals, so an all-zero code such as the end-use code
+  `00000` (green coffee) became `0` and the query returned no rows.
+
 ## [0.1.1] - 2026-10-26
 
 ### Security

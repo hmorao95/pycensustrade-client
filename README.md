@@ -193,6 +193,11 @@ uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 0901
 
 A bare filename is written under `outputs/`.
 
+Codes keep their leading zeros and are passed on exactly as typed:
+`--commodity 00000` (the end-use code for green coffee) stays `00000` and
+`--country 0003` stays `0003`, with `--flag value`, `--flag=value` or
+positionally.
+
 ## Variables worth knowing (imports)
 
 | Variable | Meaning |

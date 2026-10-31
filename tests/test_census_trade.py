@@ -497,6 +497,128 @@ def test_main_reports_errors(
     assert "CENSUS_API_KEY" in capsys.readouterr().err
 
 
+class _Recorder:
+    """Stand-in client that records the keyword arguments the CLI passes on."""
+
+    def __init__(self, calls: list[dict[str, object]]) -> None:
+        """Keep the list that each call is appended to."""
+        self.calls = calls
+
+    def get_data(self, endpoint: str, **kwargs: object) -> pd.DataFrame:
+        """Record the call and return an empty frame."""
+        self.calls.append({"endpoint": endpoint, **kwargs})
+        return pd.DataFrame()
+
+    def to_csv(self, path: str, endpoint: str, **kwargs: object) -> str:
+        """Record the call and return the path."""
+        self.calls.append({"endpoint": endpoint, **kwargs})
+        return path
+
+
+def _recording_cli(calls: list[dict[str, object]]) -> core._Cli:
+    """Return a CLI facade whose client records each call's keyword arguments."""
+    cli = core._Cli.__new__(core._Cli)
+    cli._ct = _Recorder(calls)  # type: ignore[assignment]
+    return cli
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # An end-use code made only of zeros would otherwise become the int 0.
+        (["get-data", "imports/enduse", "--commodity", "00000"], "00000"),
+        (["get-data", "imports/hs", "--commodity", "090111"], "090111"),
+        # The --flag=value form.
+        (["get-data", "imports/enduse", "--commodity=00000"], "00000"),
+        # The flag before the positional endpoint.
+        (["get-data", "--commodity", "00000", "imports/enduse"], "00000"),
+        # Positionally: endpoint, variables, commodity.
+        (["get-data", "imports/enduse", "GEN_VAL_MO", "00000"], "00000"),
+        # A comma list would otherwise become a tuple of ints.
+        (["get-data", "imports/hs", "--commodity", "2709,2710"], "2709,2710"),
+        (["get-data", "imports/hs", "--commodity", "0901,0902"], "0901,0902"),
+        # A value already quoted for Fire keeps working.
+        (["get-data", "imports/hs", "--commodity", '"090111"'], "090111"),
+    ],
+)
+def test_cli_keeps_commodity_codes_as_text(command: list[str], expected: str) -> None:
+    """Commodity codes reach the client exactly as typed."""
+    calls: list[dict[str, object]] = []
+    core._keep_codes_as_text()
+    fire.Fire(_recording_cli(calls), command=command)
+    assert calls[-1]["commodity"] == expected
+
+
+def test_cli_keeps_country_codes_and_writer_codes_as_text(tmp_path: Path) -> None:
+    """Country codes and the writers' codes keep their leading zeros too."""
+    calls: list[dict[str, object]] = []
+    core._keep_codes_as_text()
+    cli = _recording_cli(calls)
+    fire.Fire(cli, command=["get-data", "imports/hs", "--country", "0003"])
+    assert calls[-1]["country"] == "0003"
+    fire.Fire(
+        cli,
+        command=[
+            "to-csv",
+            str(tmp_path / "out.csv"),
+            "--endpoint",
+            "imports/enduse",
+            "--commodity",
+            "00000",
+            "--country=2010,5700",
+        ],
+    )
+    written = calls[-1]
+    assert (written["commodity"], written["country"]) == ("00000", "2010,5700")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("00000", "00000"),
+        ('"0901"', "0901"),
+        ("'0901'", "0901"),
+        ("\"0901'", "\"0901'"),
+        ('"', '"'),
+        ("", ""),
+    ],
+)
+def test_code_text_drops_one_pair_of_quotes(text: str, expected: str) -> None:
+    """Only a matching pair of quotes around the whole value is removed."""
+    assert core._code_text(text) == expected
+
+
+def test_every_command_with_codes_keeps_them_as_text() -> None:
+    """Each command taking a code parameter gets the text parse function."""
+    core._keep_codes_as_text()
+    for name in ("get_data", "to_csv", "to_parquet"):
+        named = fire.decorators.GetParseFns(getattr(core._Cli, name))["named"]
+        assert named == dict.fromkeys(core._CODE_PARAMS, core._code_text)
+    assert not fire.decorators.GetParseFns(core._Cli.variables)["named"]
+
+
+def test_main_keeps_codes_as_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The console entry point applies the code handling itself."""
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(core, "CensusTrade", lambda: _Recorder(calls))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "census-trade",
+            "--log-level",
+            "WARNING",
+            "get-data",
+            "--commodity",
+            "00000",
+            "imports/enduse",
+            "--country=0003",
+        ],
+    )
+    core.main()
+    assert calls[-1]["commodity"] == "00000"
+    assert calls[-1]["country"] == "0003"
+
+
 # --------------------------------------------------------------------------- #
 # Logging
 # --------------------------------------------------------------------------- #
