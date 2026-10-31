@@ -589,7 +589,7 @@ def test_async_network_failure_never_reveals_the_key() -> None:
 
     async def main() -> None:
         """Make the failing request."""
-        async with _async(broken) as ct:
+        async with _async(broken, max_retries=0) as ct:
             await ct.get_data("imports/hs", start="2024-01")
 
     with pytest.raises(RuntimeError, match="failed") as info:

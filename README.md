@@ -38,6 +38,8 @@ details:
   value.
 - Exports to CSV, Excel, Parquet or JSON, from Python or the command line.
 - Caches raw responses on disk (24-hour time-to-live) and throttles requests.
+- Retries transient failures (rate limiting, 5xx, dropped connections) with
+  exponential backoff.
 
 You need a free Census API key: register at
 <https://api.census.gov/data/key_signup.html>. The wrapper reads it from the
@@ -177,6 +179,30 @@ async def main():
 
 
 coffee = asyncio.run(main())
+```
+
+### Retries
+
+Both clients retry transient failures: HTTP 429, 500, 502, 503 and 504,
+connection errors and timeouts. They wait about 1s, 2s, 4s and 8s between
+attempts (jittered by up to 20%, at most 30s each), or the number of seconds in a
+`Retry-After` header on a 429 or 503 (also capped at 30s), for up to five
+attempts in all. Other 4xx answers (a bad query, a bad key) fail at once. When
+the retries run out, the usual `RuntimeError` is raised. Only successful answers
+are cached, and every attempt goes through the throttle. Each retry is logged at
+`WARNING` on the `census_trade` logger, without the key:
+
+```text
+Retrying GET imports/hs in 2.0s (attempt 3/5): HTTP 503
+```
+
+`max_retries` (default 4) sets the number of retries; `0` turns them off. The
+retries are done by the client itself, so they also apply to a `session` (or
+async `client`) you pass in; use `max_retries=0` if that session already
+retries on its own.
+
+```python
+ct = CensusTrade(max_retries=2)  # three attempts at most
 ```
 
 ## Command line

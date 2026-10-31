@@ -318,7 +318,8 @@ def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
             msg = f"failed: {url}?key={dict(params)['key']}"
             raise requests.ConnectionError(msg)
 
-    ct = CensusTrade(api_key=_KEY, cache_dir="", session=_Broken())  # type: ignore[arg-type]
+    # max_retries=0: this checks the first failure (see test_retries.py).
+    ct = CensusTrade(api_key=_KEY, cache_dir="", session=_Broken(), max_retries=0)  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="failed") as info:
         ct.get_data("imports/hs", start="2024-01")
     assert _KEY not in str(info.value)

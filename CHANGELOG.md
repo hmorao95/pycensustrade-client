@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Retries with exponential backoff, in both clients: HTTP 429, 500, 502, 503
+  and 504, connection errors and timeouts are retried after about 1s, 2s, 4s and
+  8s (jittered, capped at 30s; a numeric `Retry-After` on 429/503 is honoured,
+  also capped), for up to five attempts. Other 4xx answers are never retried,
+  and exhausted retries raise the same `RuntimeError` as before. New
+  `max_retries` argument (default 4; 0 disables) on `CensusTrade` and
+  `AsyncCensusTrade`. Each retry is logged at WARNING on the `census_trade`
+  logger, without the key; every attempt goes through the throttle, and only
+  successful answers are cached.
 - Opt-in `tidy=True` on `get_data` (forwarded by the writers; CLI `--tidy`): a
   long frame of `date`, the dimensions `flow`, `classification`,
   `commodity_level`, `commodity_code`, `commodity_name`, `country_code`,
