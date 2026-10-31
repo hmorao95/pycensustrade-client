@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- CLI flag `--no-cache`, accepted before or after any command, to skip the
+  on-disk response cache. By default the CLI still caches in
+  `~/.cache/census_trade`.
 - Retries with exponential backoff, in both clients: HTTP 429, 500, 502, 503
   and 504, connection errors and timeouts are retried after about 1s, 2s, 4s and
   8s (jittered, capped at 30s; a numeric `Retry-After` on 429/503 is honoured,
@@ -45,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- **Behaviour change:** `cache_dir=None` now disables the on-disk cache (it
+  used to mean the default `~/.cache/census_trade` directory); omit the argument or
+  pass the new `DEFAULT_CACHE_DIR` for the default. `""` still disables the
+  cache, and calling `CensusTrade()` / `AsyncCensusTrade()` with no `cache_dir` caches in
+  `~/.cache/census_trade` as before. `DEFAULT_CACHE_DIR` is exported from the
+  package; the home directory is looked up when a client is built, not at
+  import.
 - The key redaction filter now also sits on the package logger, masks any
   `key=<value>` query parameter by pattern (even for a key no client has
   registered), and registers the key when the client is created. Keys shorter

@@ -205,6 +205,30 @@ retries on its own.
 ct = CensusTrade(max_retries=2)  # three attempts at most
 ```
 
+### Caching
+
+Raw API responses are cached on disk for 24 hours (`cache_ttl_hours`). Where
+is set by `cache_dir`:
+
+| `cache_dir` | Cache |
+|---|---|
+| omitted, or `DEFAULT_CACHE_DIR` | `~/.cache/census_trade` (the home directory is looked up when the client is built) |
+| `None` (or `""`) | off: nothing is read from or written to disk |
+| a path | that directory (created if missing) |
+
+```python
+from census_trade import DEFAULT_CACHE_DIR, CensusTrade
+
+CensusTrade()  # ~/.cache/census_trade
+CensusTrade(cache_dir=DEFAULT_CACHE_DIR)  # the same, explicitly
+CensusTrade(cache_dir=None)  # no disk cache
+CensusTrade(cache_dir="data/cache")  # a cache of your own
+```
+
+`AsyncCensusTrade` takes the same values and shares the cache with `CensusTrade`. On the
+command line the default directory is used; `--no-cache` (before or after the
+command) turns the cache off: `census-trade --no-cache endpoints`.
+
 ## Command line
 
 ```bash
@@ -217,7 +241,8 @@ uv run census-trade get-data imports/hs --commodity 090111 --start 2024-01 --tid
 uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
 ```
 
-A bare filename is written under `outputs/`.
+A bare filename is written under `outputs/`. Add `--no-cache` (before or after
+the command) to skip the on-disk response cache; see [Caching](#caching).
 
 Codes keep their leading zeros and are passed on exactly as typed:
 `--commodity 00000` (the end-use code for green coffee) stays `00000` and

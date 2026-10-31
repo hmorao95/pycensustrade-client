@@ -67,6 +67,7 @@ Command line:
 from __future__ import annotations
 
 import asyncio  # Runs the async client's yearly requests concurrently.
+import enum  # Builds the DEFAULT_CACHE_DIR sentinel type.
 import hashlib  # Derives the on-disk cache filename from the request signature.
 import json  # Serialises the cache key and reads/writes cached JSON payloads.
 import logging  # Reports requests, cache hits and progress; redacts the key.
@@ -306,6 +307,58 @@ def _redact(text: str, secret: str | None) -> str:
         str: The text with every occurrence of the secret replaced by ``***``.
     """
     return text.replace(secret, "***") if secret else text
+
+
+class _DefaultCacheDir(enum.Enum):
+    """
+    Type of :data:`DEFAULT_CACHE_DIR`, the "use the default cache" marker.
+
+    A one-member enum rather than a ready-made path, so that the default
+    directory (``~/.cache/census_trade``) is resolved when a client is constructed, not
+    when the module is imported: a changed home directory (or a test patching
+    :meth:`pathlib.Path.home`) is honoured. Being an enum member, it is a
+    distinct value that type checkers can narrow on, and it can never be
+    confused with ``None``, which means "no on-disk cache".
+    """
+
+    DEFAULT_CACHE_DIR = "DEFAULT_CACHE_DIR"
+
+    def __repr__(self) -> str:
+        """
+        Return the public name, so signatures read ``cache_dir=DEFAULT_CACHE_DIR``.
+
+        Returns:
+            str: The literal ``"DEFAULT_CACHE_DIR"``.
+        """
+        return "DEFAULT_CACHE_DIR"
+
+
+#: Default value of every ``cache_dir`` argument: cache responses in
+#: ``~/.cache/census_trade`` (the home directory is looked up when the client is
+#: built). Pass ``cache_dir=None`` (or ``""``) instead to disable the on-disk
+#: cache, or any path to use that directory.
+DEFAULT_CACHE_DIR = _DefaultCacheDir.DEFAULT_CACHE_DIR
+
+
+def _resolve_cache_dir(cache_dir: str | Path | _DefaultCacheDir | None) -> Path | None:
+    """
+    Turn a ``cache_dir`` argument into the cache directory to use, if any.
+
+    :data:`DEFAULT_CACHE_DIR` maps to ``~/.cache/census_trade`` under the *current*
+    home directory; ``None`` and any other falsy value (such as ``""``) disable
+    the on-disk cache; anything else is taken as the directory path. Nothing is
+    created here; the clients create the directory themselves.
+
+    Args:
+        cache_dir (str | Path | _DefaultCacheDir | None): The value passed to a
+            client constructor.
+
+    Returns:
+        Path | None: The cache directory, or ``None`` when caching is off.
+    """
+    if isinstance(cache_dir, _DefaultCacheDir):
+        return Path.home() / ".cache" / "census_trade"
+    return Path(cache_dir) if cache_dir else None
 
 
 def _cache_path(
@@ -1127,9 +1180,10 @@ class _CensusBase:
     Args:
         api_key (str | None): Census API key, or ``None`` to read
             ``CENSUS_API_KEY``.
-        cache_dir (str | Path | None): Directory for cached raw responses;
-            ``None`` means ``~/.cache/census_trade``, any other falsy value
-            disables the disk cache.
+        cache_dir (str | Path | _DefaultCacheDir | None): Directory used to
+            cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
+            means ``~/.cache/census_trade`` (resolved when the client is built).
+            ``None`` (or ``""``) disables the on-disk cache.
         cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
         requests_per_second (float | None): Network-request throttle, or
@@ -1140,7 +1194,7 @@ class _CensusBase:
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | None = None,
+        cache_dir: str | Path | _DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
@@ -1151,8 +1205,9 @@ class _CensusBase:
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | None): Where to cache responses, or a falsy
-                value to disable the disk cache.
+            cache_dir (str | Path | _DefaultCacheDir | None): Cache directory;
+                :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
+                (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network-request throttle, or
@@ -1168,9 +1223,7 @@ class _CensusBase:
         self.max_retries = max_retries
         self.api_key = api_key or os.environ.get(_ENV_KEY)
         _register_secret(self.api_key)
-        if cache_dir is None:
-            cache_dir = Path.home() / ".cache" / "census_trade"
-        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.cache_dir = _resolve_cache_dir(cache_dir)
         if self.cache_dir:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_ttl_seconds = cache_ttl_hours * 3600.0
@@ -1412,9 +1465,10 @@ class CensusTrade(_CensusBase):
             ``CENSUS_API_KEY`` environment variable is used; if neither is set,
             data queries raise :class:`ValueError`. Register for a free key at
             https://api.census.gov/data/key_signup.html.
-        cache_dir (str | Path | None): Directory for cached raw responses.
-            Defaults to ``~/.cache/census_trade``; a falsy value disables the
-            disk cache.
+        cache_dir (str | Path | _DefaultCacheDir | None): Directory used to
+            cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
+            means ``~/.cache/census_trade`` (resolved when the client is built).
+            ``None`` (or ``""``) disables the on-disk cache.
         cache_ttl_hours (float): How long a cached response stays fresh. Trade
             data are released monthly, so the 24-hour default is conservative.
         timeout (float): Per-request timeout in seconds.
@@ -1437,7 +1491,7 @@ class CensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | None = None,
+        cache_dir: str | Path | _DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
@@ -1449,8 +1503,9 @@ class CensusTrade(_CensusBase):
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | None): Where to cache responses, or a falsy
-                value to disable the disk cache.
+            cache_dir (str | Path | _DefaultCacheDir | None): Cache directory;
+                :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
+                (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network-request throttle, or
@@ -1921,9 +1976,10 @@ class AsyncCensusTrade(_CensusBase):
     Args:
         api_key (str | None): Census API key, or ``None`` to read
             ``CENSUS_API_KEY``.
-        cache_dir (str | Path | None): Directory for cached raw responses;
-            ``None`` means ``~/.cache/census_trade`` (shared with
-            :class:`CensusTrade`), any other falsy value disables the cache.
+        cache_dir (str | Path | _DefaultCacheDir | None): Directory used to
+            cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
+            means ``~/.cache/census_trade`` (resolved when the client is built).
+            ``None`` (or ``""``) disables the on-disk cache.
         cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
         requests_per_second (float | None): Network-request throttle, or
@@ -1939,7 +1995,7 @@ class AsyncCensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | None = None,
+        cache_dir: str | Path | _DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
@@ -1952,8 +2008,9 @@ class AsyncCensusTrade(_CensusBase):
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | None): Where to cache responses, or a falsy
-                value to disable the disk cache.
+            cache_dir (str | Path | _DefaultCacheDir | None): Cache directory;
+                :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
+                (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network-request throttle, or
@@ -2389,10 +2446,15 @@ class _Cli:
     returned DataFrame's attributes instead of its rows.
 
     The constructor's parameters become global flags, accepted with any
-    command: ``--log-level`` and ``--log-file``.
+    command: ``--no-cache``, ``--log-level`` and ``--log-file``.
     """
 
-    def __init__(self, log_level: str = "WARNING", log_file: str | None = None) -> None:
+    def __init__(
+        self,
+        log_level: str = "WARNING",
+        log_file: str | None = None,
+        no_cache: bool = False,
+    ) -> None:
         """
         Set up CLI logging and the default client.
 
@@ -2404,9 +2466,11 @@ class _Cli:
                 stderr, so command output on stdout stays clean.
             log_file (str | None): Append a full DEBUG log with timestamps to
                 this file. A bare filename is written into ``outputs/``.
+            no_cache (bool): Disable the on-disk response cache (``--no-cache``);
+                by default responses are cached in the default directory.
         """
         _configure_logging(log_level, self._resolve_out(log_file) if log_file else None)
-        self._ct = CensusTrade()
+        self._ct = CensusTrade(cache_dir=None) if no_cache else CensusTrade()
 
     def endpoints(self) -> str:
         """
@@ -2698,6 +2762,31 @@ def _keep_codes_as_text() -> None:
             fire.decorators.SetParseFns(**dict.fromkeys(codes, _code_text))(command)
 
 
+def _bind_no_cache_flag(argv: list[str]) -> list[str]:
+    """
+    Pin a bare ``--no-cache`` to ``True`` wherever it appears on the command line.
+
+    Fire lets a bare ``--flag`` take the next word as its value, so in
+    ``census-trade --no-cache endpoints`` the subcommand name would be swallowed as the
+    value of ``--no-cache``. Rewriting ``--no-cache`` (or ``--no_cache``) to
+    ``--no_cache=True`` makes the flag work before or after the subcommand.
+    Arguments after a standalone ``--`` (Fire's own flags such as ``--help``)
+    are left untouched.
+
+    Args:
+        argv (list[str]): The command-line arguments, without the program name.
+
+    Returns:
+        list[str]: A new argument list with ``--no-cache`` bound explicitly.
+    """
+    out: list[str] = []
+    for i, arg in enumerate(argv):
+        if arg == "--":
+            return out + argv[i:]
+        out.append("--no_cache=True" if arg in {"--no-cache", "--no_cache"} else arg)
+    return out
+
+
 def main() -> None:
     """
     Run the Fire-generated command-line interface.
@@ -2716,7 +2805,7 @@ def main() -> None:
 
     _keep_codes_as_text()
     try:
-        fire.Fire(_Cli, name="census-trade")
+        fire.Fire(_Cli, name="census-trade", command=_bind_no_cache_flag(sys.argv[1:]))
     except (ValueError, RuntimeError, KeyError) as exc:
         # The traceback still goes to the log (shown with --log-level DEBUG and
         # always written to --log-file).

@@ -10,6 +10,8 @@ Exports:
         monthly trade data.
     AsyncCensusTrade: Its async twin over ``httpx``, with concurrent yearly
         requests and the same disk cache.
+    DEFAULT_CACHE_DIR: Default ``cache_dir`` of the clients: cache in
+        ``~/.cache/census_trade``. Pass ``cache_dir=None`` to disable the disk cache.
     add_freight_metrics: Adds freight and unit-value measures to import data.
     drop_aggregates: Keeps individual partner countries, dropping groupings.
     main: Entry point for the ``python-fire`` command-line interface.
@@ -18,6 +20,7 @@ Exports:
 from __future__ import annotations
 
 from census_trade.core import (
+    DEFAULT_CACHE_DIR,
     AsyncCensusTrade,
     CensusTrade,
     add_freight_metrics,
@@ -26,6 +29,7 @@ from census_trade.core import (
 )
 
 __all__ = [
+    "DEFAULT_CACHE_DIR",
     "AsyncCensusTrade",
     "CensusTrade",
     "add_freight_metrics",
