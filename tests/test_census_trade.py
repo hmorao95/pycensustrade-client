@@ -243,10 +243,10 @@ def test_get_data_countries_only(tmp_path: Path) -> None:
 def test_get_data_variables_country_and_predicates(tmp_path: Path) -> None:
     """Custom variables, a partner code and raw predicates reach the request."""
     ct, session = _client(tmp_path, _DATA_ROUTES)
-    ct.get_data(
+    ct.get_data(  # type: ignore[call-overload]
         "exports/hs",
         variables="CTY_CODE, ALL_VAL_MO",
-        country=5520,  # type: ignore[arg-type]
+        country=5520,
         start="2024-01",
         predicates={"DISTRICT": "13"},
     )

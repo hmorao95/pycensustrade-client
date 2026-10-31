@@ -24,7 +24,13 @@ This module hides that behind a small, typed client. Concretely,
   * drops regional aggregate rows on request (:func:`drop_aggregates`) and adds
     freight and unit-value measures to import data (:func:`add_freight_metrics`),
   * exports straight to CSV/Excel/Parquet/JSON (:meth:`to_csv` and friends),
+  * keeps a CSV current with new and revised rows (:meth:`update_csv`),
+  * reshapes rows into a long ``date`` / dimensions / ``value`` / ``unit``
+    frame (``tidy=True``) or returns polars (``as_polars=True``),
   * caches raw responses on disk so repeat calls are cheap.
+
+:class:`AsyncCensusTrade` is the async twin over ``httpx``; it fetches the
+yearly requests of a query concurrently and shares the disk cache.
 
 The API key is a secret. It is never logged, written to disk or used in a cache
 filename, and it is removed from every error message this module raises, since
@@ -53,10 +59,12 @@ Command line:
     census-trade endpoints
     census-trade variables imports/hs
     census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-12
+    census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2024-12 --tidy
 """
 
 from __future__ import annotations
 
+import asyncio  # Runs the async client's yearly requests concurrently.
 import hashlib  # Derives the on-disk cache filename from the request signature.
 import json  # Serialises the cache key and reads/writes cached JSON payloads.
 import logging  # Reports requests, cache hits and progress; redacts the key.
@@ -65,15 +73,18 @@ import re  # Validates YYYY-MM months; masks the key parameter in logged URLs.
 import sys  # Writes clean CLI error messages to stderr.
 import time  # Freshness checks for cached files and the request throttle.
 from pathlib import Path  # Cross-platform filesystem paths for the cache/outputs.
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, overload
 
+import httpx  # Async HTTP client backing :class:`AsyncCensusTrade`.
 import pandas as pd  # The core tabular data type used throughout the module.
 import requests  # HTTP client for calling the Census API.
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Hashable, Mapping, Sequence
 
-__all__ = ["CensusTrade", "add_freight_metrics", "drop_aggregates"]
+    import polars as pl
+
+__all__ = ["AsyncCensusTrade", "CensusTrade", "add_freight_metrics", "drop_aggregates"]
 
 # A decoded response: rows (header first) for data queries, a dict for metadata.
 _Payload = list[list[str]] | dict[str, Any]
@@ -137,6 +148,25 @@ _HS_EXPORT_EXTRA = ("QTY_1_MO", "UNIT_QY1")
 
 # Numeric fields end in one of these suffixes (monthly and year-to-date values).
 _NUMERIC_SUFFIXES = ("_MO", "_YR")
+
+# The standard dimension columns of the tidy (``tidy=True``) frame, after
+# ``date``; columns a query adds (such as a DISTRICT predicate) follow them,
+# then ``variable``, ``value`` and ``unit``.
+_TIDY_DIMS = (
+    "flow",
+    "classification",
+    "commodity_level",
+    "commodity_code",
+    "commodity_name",
+    "country_code",
+    "country_name",
+)
+
+# Distribution name, for the hint when the optional polars extra is missing.
+_DIST_NAME = "census-trade-api"
+
+# Concurrent requests an AsyncCensusTrade makes by default.
+_MAX_CONCURRENCY = 4
 
 
 # The package logger. As a library it only emits records; the NullHandler keeps
@@ -204,7 +234,8 @@ class _RedactKeyFilter(logging.Filter):
 # One filter instance for the process; every key a client uses is registered on
 # it (see ``_register_secret``).
 _REDACT_FILTER = _RedactKeyFilter()
-for _name in ("urllib3.connectionpool", "urllib3.util.retry", "census_trade"):
+# httpx logs every request URL (key included) at INFO, so its logger is covered too.
+for _name in ("urllib3.connectionpool", "urllib3.util.retry", "httpx", "census_trade"):
     logging.getLogger(_name).addFilter(_REDACT_FILTER)
 
 
@@ -456,29 +487,561 @@ def add_freight_metrics(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-class CensusTrade:
+async def _asleep(seconds: float) -> None:
     """
-    Client for the U.S. Census Bureau international trade timeseries API.
-
-    One instance authenticates, lists endpoints and their variables, and pulls
-    monthly trade rows into tidy DataFrames. Network access, throttling and the
-    on-disk response cache are handled internally.
+    Wait without blocking the event loop; the async client's only sleep.
 
     Args:
-        api_key (str | None): Census API key. When omitted the
-            ``CENSUS_API_KEY`` environment variable is used; if neither is set,
-            data queries raise :class:`ValueError`. Register for a free key at
-            https://api.census.gov/data/key_signup.html.
-        cache_dir (str | Path | None): Directory for cached raw responses.
-            Defaults to ``~/.cache/census_trade``; a falsy value disables the
-            disk cache.
-        cache_ttl_hours (float): How long a cached response stays fresh. Trade
-            data are released monthly, so the 24-hour default is conservative.
+        seconds (float): How long to wait.
+    """
+    await asyncio.sleep(seconds)
+
+
+def _read_cache(
+    cache_file: Path | None, ttl_seconds: float, path: str
+) -> _Payload | None:
+    """
+    Return a fresh cached payload, or ``None`` on a miss or an expired file.
+
+    Args:
+        cache_file (Path | None): The cache file, or ``None`` if caching is off.
+        ttl_seconds (float): How long a cached payload stays fresh.
+        path (str): The request path, for the log line.
+
+    Returns:
+        _Payload | None: The cached payload, or ``None``.
+    """
+    if not cache_file or not cache_file.exists():
+        return None
+    age = time.time() - cache_file.stat().st_mtime
+    if age < ttl_seconds:
+        _log.debug("Cache hit: %s (age %.0fs)", path, age)
+        cached: _Payload = json.loads(cache_file.read_text("utf-8"))
+        return cached
+    _log.debug("Cache expired: %s (age %.0fs)", path, age)
+    return None
+
+
+def _decode(
+    status: int, text: str, decode_json: Callable[[], Any], api_key: str | None
+) -> _Payload:
+    """
+    Turn an answer into a payload, or raise the module's error for it.
+
+    The Census API answers "no rows" with HTTP 204 and an empty body, which
+    becomes an empty list. Errors come back as plain text with a 4xx status, or
+    as an HTML page for a bad key; both are raised with the key removed. Shared
+    by the sync (``requests``) and async (``httpx``) clients.
+
+    Args:
+        status (int): The HTTP status.
+        text (str): The body.
+        decode_json (Callable[[], Any]): Decodes the body as JSON (the
+            response's ``json`` method).
+        api_key (str | None): The key to scrub from messages.
+
+    Returns:
+        _Payload: The decoded payload (a list of rows, or a metadata dict).
+
+    Raises:
+        RuntimeError: On an error status or a non-JSON body.
+    """
+    if status == 204 or not text.strip():  # ruff: ignore[magic-value-comparison] - HTTP 204 No Content
+        return []
+    if status >= 400:  # ruff: ignore[magic-value-comparison] - HTTP error range
+        body = text.strip()[:300]
+        msg = _redact(f"Census API error (HTTP {status}): {body}", api_key)
+        raise RuntimeError(msg)
+    try:
+        payload: _Payload = decode_json()
+    except ValueError:
+        body = text.strip()[:300]
+        msg = _redact(
+            f"Census API returned a non-JSON response (often an invalid API key): {body}",
+            api_key,
+        )
+        raise RuntimeError(msg) from None
+    return payload
+
+
+def _as_polars(frame: pd.DataFrame) -> pl.DataFrame:
+    """
+    Convert a result to a polars DataFrame (``as_polars=True``).
+
+    polars is an optional extra, imported only here.
+
+    Args:
+        frame (pd.DataFrame): The pandas result.
+
+    Returns:
+        pl.DataFrame: The same rows and columns in polars.
+
+    Raises:
+        ImportError: If polars is not installed.
+    """
+    try:
+        import polars as pl  # Imported lazily: polars is an optional extra.
+    except ImportError as exc:
+        msg = f'polars is not installed; install it with pip install "{_DIST_NAME}[polars]"'
+        raise ImportError(msg) from exc
+    return pl.from_pandas(frame)
+
+
+# --------------------------------------------------------------------------- #
+# Tidy output
+# --------------------------------------------------------------------------- #
+def _is_measure(column: object) -> bool:
+    """
+    Tell whether a column holds a measure (a monthly or year-to-date number).
+
+    Args:
+        column (object): A column name.
+
+    Returns:
+        bool: ``True`` for names ending in ``_MO`` or ``_YR``.
+    """
+    return str(column).endswith(_NUMERIC_SUFFIXES)
+
+
+def _is_unit(column: object) -> bool:
+    """
+    Tell whether a column names a quantity unit (``UNIT_QY1``, ``UNIT_QY2``).
+
+    Args:
+        column (object): A column name.
+
+    Returns:
+        bool: ``True`` for the unit columns.
+    """
+    return str(column).startswith("UNIT_QY")
+
+
+def _is_label(column: object) -> bool:
+    """
+    Tell whether a column is a label rather than a code.
+
+    Args:
+        column (object): A column name.
+
+    Returns:
+        bool: ``True`` for names ending in ``_NAME`` or ``DESC`` (``CTY_NAME``,
+        ``I_COMMODITY_SDESC``...).
+    """
+    name = str(column)
+    return name.endswith(("_NAME", "DESC"))
+
+
+def _measure_unit(measure: str) -> str | None:
+    """
+    Return the unit of a measure, or the unit column that holds it.
+
+    Values, charges, CIF values and duties are in US dollars, shipping weights
+    in kilograms; the first and second quantities are in the row's
+    ``UNIT_QY1`` / ``UNIT_QY2``.
+
+    Args:
+        measure (str): A measure id such as ``GEN_VAL_MO``.
+
+    Returns:
+        str | None: ``"USD"``, ``"kg"``, ``"UNIT_QY1"`` / ``"UNIT_QY2"`` (a
+        column to read the unit from), or ``None`` when unknown.
+    """
+    parts = set(measure.split("_"))
+    if parts & {"VAL", "CHA", "CIF", "DUT"}:
+        return "USD"
+    if "WGT" in parts:
+        return "kg"
+    for number in ("1", "2"):
+        if {f"QY{number}", f"QTY{number}"} & parts or f"QTY_{number}_" in measure:
+            return f"UNIT_QY{number}"
+    return None
+
+
+def _extra_dims(frame: pd.DataFrame, code_var: str) -> list[str]:
+    """
+    List the identifying columns beyond the standard tidy dimensions.
+
+    These are the code columns a query adds, such as a ``DISTRICT``
+    predicate: every column that is not the date, a measure, a unit, a label
+    or one of the columns the standard dimensions come from.
+
+    Args:
+        frame (pd.DataFrame): Rows from :meth:`CensusTrade.get_data`.
+        code_var (str): The endpoint's classification column.
+
+    Returns:
+        list[str]: The source column names, in the frame's order.
+    """
+    standard = {"date", "time", "YEAR", "MONTH", "CTY_CODE", "COMM_LVL", code_var}
+    return [
+        str(c)
+        for c in frame.columns
+        if str(c) not in standard
+        and not _is_measure(c)
+        and not _is_unit(c)
+        and not _is_label(c)
+    ]
+
+
+def _text_column(frame: pd.DataFrame, column: str) -> pd.Series:
+    """
+    Return a column as text, or an all-missing one if it is absent.
+
+    Args:
+        frame (pd.DataFrame): The rows (index reset).
+        column (str): The source column.
+
+    Returns:
+        pd.Series: Strings with ``<NA>`` for missing values.
+    """
+    if column in frame.columns:
+        return frame[column].astype("string")
+    return pd.Series([pd.NA] * len(frame), dtype="string")
+
+
+def _tidy_dimensions(
+    frame: pd.DataFrame, endpoint: str
+) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Build the ``date`` and dimension columns of the tidy frame.
+
+    Args:
+        frame (pd.DataFrame): The rows, in the default shape (index reset).
+        endpoint (str): The validated endpoint.
+
+    Returns:
+        tuple[pd.DataFrame, list[str]]: One row per input row with ``date`` and
+        the dimensions, and the dimension names (``variable`` last).
+    """
+    flow, classification = endpoint.split("/")
+    code_var = _ENDPOINTS[endpoint][0]
+    rows = len(frame)
+
+    desc = next(
+        (f"{code_var}_{s}" for s in ("SDESC", "LDESC") if f"{code_var}_{s}" in frame),
+        "",
+    )
+    base = pd.DataFrame(
+        {"date": pd.to_datetime(frame["date"]).astype("datetime64[ns]")}
+    )
+    base["flow"] = pd.Series([flow] * rows, dtype="string")
+    base["classification"] = pd.Series([classification] * rows, dtype="string")
+    base["commodity_level"] = _text_column(frame, "COMM_LVL")
+    base["commodity_code"] = _text_column(frame, code_var)
+    base["commodity_name"] = _text_column(frame, desc)
+    base["country_code"] = _text_column(frame, "CTY_CODE")
+    base["country_name"] = _text_column(frame, "CTY_NAME")
+    extras = _extra_dims(frame, code_var)
+    for column in extras:
+        base[column.lower()] = _text_column(frame, column)
+    return base, [*_TIDY_DIMS, *(c.lower() for c in extras), "variable"]
+
+
+def _to_tidy(frame: pd.DataFrame, endpoint: str) -> pd.DataFrame:
+    """
+    Reshape :meth:`CensusTrade.get_data` rows into the long ``tidy=True`` frame.
+
+    The columns are ``date`` (first day of the month), the dimensions
+    ``flow`` (``imports`` / ``exports``), ``classification`` (``hs``,
+    ``naics``, ``enduse``), ``commodity_level`` (``COMM_LVL``),
+    ``commodity_code`` (the endpoint's code variable), ``commodity_name``,
+    ``country_code`` (``CTY_CODE``) and ``country_name``, then any further
+    code columns the query added (lower-cased, e.g. ``district``),
+    ``variable`` (the measure id, e.g. ``GEN_VAL_MO``), ``value``
+    (``float64``) and ``unit`` (``USD`` for values, charges and duties, ``kg``
+    for weights, the row's ``UNIT_QY1`` / ``UNIT_QY2`` for quantities, missing
+    otherwise). A dimension the query did not return is all missing. Rows are
+    sorted by the dimensions, then the date.
+
+    Args:
+        frame (pd.DataFrame): The rows, in the default shape.
+        endpoint (str): The validated endpoint, e.g. ``"imports/hs"``.
+
+    Returns:
+        pd.DataFrame: The long frame, index reset.
+    """
+    frame = frame.reset_index(drop=True)
+    rows = len(frame)
+    base, dims = _tidy_dimensions(frame, endpoint)
+    columns = ["date", *dims, "value", "unit"]
+    parts = []
+    for measure in (str(c) for c in frame.columns if _is_measure(c)):
+        part = base.copy()
+        part["variable"] = measure
+        part["value"] = pd.to_numeric(frame[measure], errors="coerce")
+        unit = _measure_unit(measure)
+        units = (
+            _text_column(frame, unit)
+            if unit is not None and unit.startswith("UNIT_")
+            else pd.Series([unit] * rows, dtype="string")
+        )
+        # A blank unit (the API sends "" where none applies) is missing.
+        part["unit"] = units.mask(units.str.strip().str.len() == 0)
+        parts.append(part)
+    tidy = pd.concat(parts, ignore_index=True) if parts else base.iloc[0:0]
+    tidy = tidy.reindex(columns=columns)
+    dtypes: dict[Hashable, Any] = dict.fromkeys(columns, pd.StringDtype())
+    dtypes |= {"date": "datetime64[ns]", "value": "float64"}
+    tidy = tidy.astype(dtypes)
+    order = [*(d for d in dims if not d.endswith("_name")), "date"]
+    return tidy.sort_values(order, kind="stable").reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------- #
+# Incremental updates
+# --------------------------------------------------------------------------- #
+def _is_tidy(frame: pd.DataFrame) -> bool:
+    """
+    Tell whether a frame has the ``tidy=True`` shape.
+
+    Args:
+        frame (pd.DataFrame): A result.
+
+    Returns:
+        bool: ``True`` when it starts with ``date`` and ends with ``variable``,
+        ``value`` and ``unit``.
+    """
+    columns = [str(c) for c in frame.columns]
+    return columns[:1] == ["date"] and columns[-3:] == ["variable", "value", "unit"]
+
+
+def _row_key_columns(frame: pd.DataFrame) -> list[str]:
+    """
+    Return the columns that identify a row for an upsert.
+
+    Every column that is not a value, a unit or a label: in the default shape
+    that is ``time`` and the code columns (``CTY_CODE``, the commodity code,
+    ``COMM_LVL``, predicates), the parsed ``date`` being derived from ``time``;
+    in the tidy shape the dimension codes, ``variable`` and ``date``. Labels
+    (``CTY_NAME``, descriptions) are left out, so a renamed country does not
+    duplicate its rows.
+
+    Args:
+        frame (pd.DataFrame): A result.
+
+    Returns:
+        list[str]: The key columns.
+    """
+    if _is_tidy(frame):
+        return [
+            str(c)
+            for c in frame.columns
+            if str(c) not in {"value", "unit"} and not str(c).endswith("_name")
+        ]
+    return [
+        str(c)
+        for c in frame.columns
+        if str(c) != "date"
+        and not _is_measure(c)
+        and not _is_unit(c)
+        and not _is_label(c)
+    ]
+
+
+def _compared_columns(frame: pd.DataFrame) -> list[str]:
+    """
+    Return the columns whose change marks a row as revised.
+
+    Args:
+        frame (pd.DataFrame): A result.
+
+    Returns:
+        list[str]: ``value`` and ``unit`` in the tidy shape; the measures and
+        unit columns in the default one.
+    """
+    if _is_tidy(frame):
+        return ["value", "unit"]
+    return [str(c) for c in frame.columns if _is_measure(c) or _is_unit(c)]
+
+
+def _row_keys(frame: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
+    """
+    Render each row's key as one comparable string.
+
+    Codes are compared as text and dates as ISO timestamps, so a fresh pull
+    and a CSV round trip produce the same keys.
+
+    Args:
+        frame (pd.DataFrame): The rows.
+        columns (Sequence[str]): The key columns.
+
+    Returns:
+        pd.Series: One string per row, on ``frame``'s index.
+    """
+    key = pd.Series("", index=frame.index, dtype="string")
+    for column in columns:
+        if column not in frame.columns:
+            part = pd.Series("", index=frame.index, dtype="string")
+        elif column == "date":
+            when = pd.to_datetime(frame[column])
+            part = when.dt.strftime("%Y-%m-%dT%H:%M:%S").astype("string")
+        else:
+            part = frame[column].astype("string").str.strip()
+        # The unit separator cannot occur in a code, so keys cannot collide.
+        key = key + "\x1f" + part.fillna("")
+    return key
+
+
+def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
+    """
+    Compare two aligned columns, counting two missing values as equal.
+
+    Args:
+        fresh (pd.Series): The freshly fetched values.
+        prior (pd.Series): The stored values, on the same index.
+
+    Returns:
+        pd.Series: ``True`` where they differ.
+    """
+    numeric = pd.api.types.is_numeric_dtype
+    if numeric(fresh) or numeric(prior):
+        a = pd.to_numeric(fresh, errors="coerce").astype("float64")
+        b = pd.to_numeric(prior, errors="coerce").astype("float64")
+        return ~((a == b) | (a.isna() & b.isna()))
+    a_text, b_text = fresh.astype("string"), prior.astype("string")
+    same = (a_text == b_text).fillna(value=False) | (a_text.isna() & b_text.isna())
+    return ~same.astype(bool)
+
+
+def _select_new(
+    fresh: pd.DataFrame, existing: pd.DataFrame, *, include_revisions: bool = True
+) -> pd.DataFrame:
+    """
+    Return the rows of ``fresh`` that are new, or revised, versus ``existing``.
+
+    Args:
+        fresh (pd.DataFrame): The rows just fetched.
+        existing (pd.DataFrame): The rows already held.
+        include_revisions (bool): Also return rows whose key is held but whose
+            values changed.
+
+    Returns:
+        pd.DataFrame: The selected rows of ``fresh``, index reset.
+    """
+    if existing.empty:
+        return fresh.reset_index(drop=True)
+    keys = _row_key_columns(fresh)
+    fresh_keys = _row_keys(fresh, keys).to_numpy()
+    prior = existing.assign(_key=_row_keys(existing, keys).to_numpy())
+    prior = prior.drop_duplicates("_key", keep="last").set_index("_key")
+    held = pd.Series(fresh_keys).isin(prior.index).to_numpy()
+    selected = ~held
+    if include_revisions and held.any():
+        # Line the held rows up with the fresh ones (unmatched rows read NaN).
+        matched = prior.reindex(fresh_keys).reset_index(drop=True)
+        for column in _compared_columns(fresh):
+            if column in matched.columns:
+                change = _differs(fresh[column].reset_index(drop=True), matched[column])
+                selected |= held & change.to_numpy()
+    return fresh.loc[selected].reset_index(drop=True)
+
+
+def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
+    """
+    Read a CSV written by :meth:`CensusTrade.update_csv` with the right types.
+
+    Every column is read as text, so codes keep their leading zeros
+    (``CTY_CODE`` ``"0003"``, commodity ``"090111"``); then the measures (or
+    ``value``) become numbers and ``date`` is parsed.
+
+    Args:
+        path (Path): The CSV.
+        fresh (pd.DataFrame): The rows just fetched, for the shape.
+
+    Returns:
+        pd.DataFrame: The rows held; empty (with ``fresh``'s columns) if the
+        file is missing or empty.
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return fresh.iloc[0:0]
+    frame = pd.read_csv(path, dtype=str)
+    for column in frame.columns:
+        if _is_measure(column) or column == "value":
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    if "date" in frame.columns:
+        frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ns]")
+    return frame
+
+
+def _coerce_existing(
+    existing: pd.DataFrame | str | Path, fresh: pd.DataFrame
+) -> pd.DataFrame:
+    """
+    Normalise what is already held (a frame or a CSV path) into a frame.
+
+    Args:
+        existing (pd.DataFrame | str | Path): The prior rows or a CSV path.
+        fresh (pd.DataFrame): The rows just fetched, for the shape.
+
+    Returns:
+        pd.DataFrame: A copy of the prior rows.
+    """
+    if isinstance(existing, (str, Path)):
+        return _read_existing(Path(existing), fresh)
+    return existing.copy()
+
+
+def _upsert(existing: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
+    """
+    Merge fresh rows over held ones: a revised key takes the fresh row.
+
+    Rows held but absent from ``fresh`` are kept, so history survives a
+    narrower pull. The result is sorted like :meth:`CensusTrade.get_data`'s
+    (by date and partner) or, in the tidy shape, by the dimensions and date.
+
+    Args:
+        existing (pd.DataFrame): The rows held.
+        fresh (pd.DataFrame): The rows just fetched.
+
+    Returns:
+        pd.DataFrame: The combined rows, index reset.
+    """
+    keys = _row_key_columns(fresh)
+    frames = [frame for frame in (existing, fresh) if not frame.empty]
+    combined = pd.concat(frames, ignore_index=True)
+    combined = combined.loc[~_row_keys(combined, keys).duplicated(keep="last")]
+    order = ["date", *keys] if "date" in combined.columns else keys
+    if _is_tidy(fresh):
+        order = [*(k for k in keys if k != "date"), "date"]
+    return combined.sort_values(order, kind="stable").reset_index(drop=True)
+
+
+class _Plan(NamedTuple):
+    """
+    The requests one :meth:`CensusTrade.get_data` call makes.
+
+    Attributes:
+        name (str): The validated endpoint.
+        wanted (list[str]): The requested variables.
+        spans (list[str]): The ``time`` predicate of each yearly request.
+        requests (list[list[tuple[str, str]]]): Each request's parameters.
+    """
+
+    name: str
+    wanted: list[str]
+    spans: list[str]
+    requests: list[list[tuple[str, str]]]
+
+
+class _CensusBase:
+    """
+    What the sync and async clients share: settings, queries and results.
+
+    Everything here is free of I/O: the key, the cache directory and freshness
+    window, endpoint validation, the ``get`` list and predicates of a query,
+    and turning the decoded payloads into a DataFrame. :class:`CensusTrade` and
+    :class:`AsyncCensusTrade` add the transport.
+
+    Args:
+        api_key (str | None): Census API key, or ``None`` to read
+            ``CENSUS_API_KEY``.
+        cache_dir (str | Path | None): Directory for cached raw responses;
+            ``None`` means ``~/.cache/census_trade``, any other falsy value
+            disables the disk cache.
+        cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
-        requests_per_second (float | None): Client-side throttle for network
-            requests (cache hits are never throttled); ``None`` disables it.
-        session (requests.Session | None): Optional pre-configured session, used
-            as passed. When omitted a new one with the package User-Agent is made.
+        requests_per_second (float | None): Network-request throttle, or
+            ``None`` to disable it.
     """
 
     def __init__(
@@ -488,10 +1051,9 @@ class CensusTrade:
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
-        session: requests.Session | None = None,
     ) -> None:
         """
-        Initialise the client; no network access happens here.
+        Set up the shared settings; see the class docstring for the arguments.
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
@@ -501,7 +1063,6 @@ class CensusTrade:
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network-request throttle, or
                 ``None`` to disable it.
-            session (requests.Session | None): Optional HTTP session, used as-is.
         """
         self.api_key = api_key or os.environ.get(_ENV_KEY)
         _register_secret(self.api_key)
@@ -512,10 +1073,6 @@ class CensusTrade:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_ttl_seconds = cache_ttl_hours * 3600.0
         self.timeout = timeout
-        if session is None:
-            session = requests.Session()
-            session.headers["User-Agent"] = _USER_AGENT
-        self.session = session
         self._min_request_interval = (
             1.0 / requests_per_second if requests_per_second else 0.0
         )
@@ -529,96 +1086,7 @@ class CensusTrade:
             str: A short representation saying whether a key is configured.
         """
         key = "set" if self.api_key else "missing"
-        return f"CensusTrade(api_key={key}, cache_dir={self.cache_dir!s})"
-
-    # ------------------------------------------------------------------ #
-    # HTTP + cache
-    # ------------------------------------------------------------------ #
-    def _throttle(self) -> None:
-        """Sleep just enough to respect the configured requests-per-second cap."""
-        if not self._min_request_interval:
-            return
-        wait = self._min_request_interval - (
-            time.monotonic() - self._last_request_monotonic
-        )
-        if wait > 0:
-            _log.debug("Throttling: sleeping %.3fs", wait)
-            time.sleep(wait)
-        self._last_request_monotonic = time.monotonic()
-
-    def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
-        """
-        Perform one GET against the API and return the decoded JSON payload.
-
-        Serves a fresh cached payload when one exists; otherwise calls the API
-        and caches the result. The Census API answers "no rows" with HTTP 204 and
-        an empty body, which is returned as an empty list. Errors come back as
-        plain text with a 4xx status, or as an HTML page for a bad key; both are
-        raised as :class:`RuntimeError` with the API key removed.
-
-        Args:
-            path (str): Path below the base URL (an endpoint, or its
-                ``variables.json``).
-            params (Sequence[tuple[str, str]]): Query parameters as (name, value)
-                pairs, including ``key`` for data queries.
-
-        Returns:
-            _Payload: The decoded payload (a list of rows, or a metadata dict).
-
-        Raises:
-            RuntimeError: On a network failure, an error status or a non-JSON
-                response.
-        """
-        cache_file = _cache_path(self.cache_dir, path, params)
-        if cache_file and cache_file.exists():
-            age = time.time() - cache_file.stat().st_mtime
-            if age < self.cache_ttl_seconds:
-                _log.debug("Cache hit: %s (age %.0fs)", path, age)
-                cached: _Payload = json.loads(cache_file.read_text("utf-8"))
-                return cached
-            _log.debug("Cache expired: %s (age %.0fs)", path, age)
-
-        self._throttle()
-        _log.debug("GET %s %s", path, _loggable(params))
-        started = time.monotonic()
-        try:
-            resp = self.session.get(
-                _BASE_URL + path, params=list(params), timeout=self.timeout
-            )
-        except requests.RequestException as exc:
-            # requests puts the full URL, key included, in its messages.
-            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
-            raise RuntimeError(msg) from None
-        _log.debug(
-            "HTTP %s for %s in %.2fs",
-            resp.status_code,
-            path,
-            time.monotonic() - started,
-        )
-
-        if resp.status_code == 204 or not resp.text.strip():  # ruff: ignore[magic-value-comparison] - HTTP 204 No Content
-            payload: _Payload = []
-        elif resp.status_code >= 400:  # ruff: ignore[magic-value-comparison] - HTTP error range
-            body = resp.text.strip()[:300]
-            msg = _redact(
-                f"Census API error (HTTP {resp.status_code}): {body}", self.api_key
-            )
-            raise RuntimeError(msg)
-        else:
-            try:
-                payload = resp.json()
-            except ValueError:
-                body = resp.text.strip()[:300]
-                msg = _redact(
-                    "Census API returned a non-JSON response (often an invalid "
-                    f"API key): {body}",
-                    self.api_key,
-                )
-                raise RuntimeError(msg) from None
-
-        if cache_file:
-            cache_file.write_text(json.dumps(payload), encoding="utf-8")
-        return payload
+        return f"{type(self).__name__}(api_key={key}, cache_dir={self.cache_dir!s})"
 
     def _key_params(self) -> list[tuple[str, str]]:
         """
@@ -681,21 +1149,18 @@ class CensusTrade:
             ]
         )
 
-    def variables(self, endpoint: str) -> pd.DataFrame:
+    @staticmethod
+    def _variables_frame(meta: _Payload) -> pd.DataFrame:
         """
-        List an endpoint's variables (public metadata; no key needed).
+        Turn an endpoint's ``variables.json`` into a table.
 
         Args:
-            endpoint (str): An endpoint such as ``"imports/hs"``.
+            meta (_Payload): The decoded metadata.
 
         Returns:
-            pd.DataFrame: One row per variable with its label, type and whether
-            it can be used as a predicate, sorted by name.
+            pd.DataFrame: One row per variable, sorted by name.
         """
-        name = self._check_endpoint(endpoint)
-        meta = self._request(f"{name}/variables.json", [])
-        if not isinstance(meta, dict):
-            meta = {}
+        info_map = meta.get("variables", {}) if isinstance(meta, dict) else {}
         rows = [
             {
                 "name": var,
@@ -703,7 +1168,7 @@ class CensusTrade:
                 "type": info.get("predicateType", ""),
                 "predicate_only": bool(info.get("predicateOnly", False)),
             }
-            for var, info in meta.get("variables", {}).items()
+            for var, info in info_map.items()
             if var not in {"for", "in", "ucgid"}
         ]
         return pd.DataFrame(rows).sort_values("name").reset_index(drop=True)
@@ -729,6 +1194,324 @@ class CensusTrade:
             base += list(_HS_IMPORT_EXTRA if imports else _HS_EXPORT_EXTRA)
         return base
 
+    def _plan(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None,
+        commodity: str | None,
+        level: str | None,
+        country: str | None,
+        start: str,
+        end: str | None,
+        predicates: Mapping[str, str] | None,
+    ) -> _Plan:
+        """
+        Turn :meth:`CensusTrade.get_data`'s arguments into the yearly requests.
+
+        Args:
+            endpoint (str): As for :meth:`CensusTrade.get_data`.
+            variables (str | Sequence[str] | None): As for
+                :meth:`CensusTrade.get_data`.
+            commodity (str | None): As for :meth:`CensusTrade.get_data`.
+            level (str | None): As for :meth:`CensusTrade.get_data`.
+            country (str | None): As for :meth:`CensusTrade.get_data`.
+            start (str): As for :meth:`CensusTrade.get_data`.
+            end (str | None): As for :meth:`CensusTrade.get_data`.
+            predicates (Mapping[str, str] | None): As for
+                :meth:`CensusTrade.get_data`.
+
+        Returns:
+            _Plan: The endpoint, the requested variables, the time spans and
+            each span's parameters.
+        """
+        name = self._check_endpoint(endpoint)
+        if variables is None:
+            wanted = self._default_variables(name)
+        elif isinstance(variables, str):
+            wanted = [v.strip() for v in variables.split(",") if v.strip()]
+        else:
+            wanted = list(variables)
+        filters: list[tuple[str, str]] = []
+        if commodity is not None:
+            filters.append((_ENDPOINTS[name][0], str(commodity)))
+        if level is not None:
+            filters.append(("COMM_LVL", level))
+        if country is not None:
+            filters.append(("CTY_CODE", str(country)))
+        filters += [(k, str(v)) for k, v in (predicates or {}).items()]
+        spans = _time_chunks(start, end or start)
+        requests_ = [
+            [("get", ",".join(wanted)), *filters, ("time", span), *self._key_params()]
+            for span in spans
+        ]
+        return _Plan(name, wanted, spans, requests_)
+
+    @staticmethod
+    def _assemble(
+        plan: _Plan,
+        payloads: Sequence[_Payload],
+        *,
+        countries_only: bool,
+        tidy: bool,
+    ) -> pd.DataFrame:
+        """
+        Stack the yearly payloads into the result DataFrame.
+
+        Args:
+            plan (_Plan): The query.
+            payloads (Sequence[_Payload]): One decoded payload per span, in order.
+            countries_only (bool): Drop regional groupings and totals.
+            tidy (bool): Return the long ``tidy=True`` frame.
+
+        Returns:
+            pd.DataFrame: The rows, oldest first.
+        """
+        frames = []
+        for number, (span, rows) in enumerate(
+            zip(plan.spans, payloads, strict=True), start=1
+        ):
+            chunk = _rows_to_frame(rows if isinstance(rows, list) else [])
+            _log.debug(
+                "%s: request %d of %d (%s), %d rows",
+                plan.name,
+                number,
+                len(plan.spans),
+                span,
+                len(chunk),
+            )
+            frames.append(chunk)
+        frames = [f for f in frames if not f.empty]
+        if not frames:
+            frame = pd.DataFrame(columns=["date", *plan.wanted])
+        else:
+            frame = _tidy(pd.concat(frames, ignore_index=True))
+            if countries_only:
+                frame = drop_aggregates(frame)
+        _log.info(
+            "Fetched %d rows from %s in %d request(s)",
+            len(frame),
+            plan.name,
+            len(plan.spans),
+        )
+        return _to_tidy(frame, plan.name) if tidy else frame
+
+
+class CensusTrade(_CensusBase):
+    """
+    Client for the U.S. Census Bureau international trade timeseries API.
+
+    One instance authenticates, lists endpoints and their variables, and pulls
+    monthly trade rows into tidy DataFrames. Network access, throttling and the
+    on-disk response cache are handled internally. The async twin is
+    :class:`AsyncCensusTrade`, also reachable as ``CensusTrade.AsyncAPI``.
+
+    Args:
+        api_key (str | None): Census API key. When omitted the
+            ``CENSUS_API_KEY`` environment variable is used; if neither is set,
+            data queries raise :class:`ValueError`. Register for a free key at
+            https://api.census.gov/data/key_signup.html.
+        cache_dir (str | Path | None): Directory for cached raw responses.
+            Defaults to ``~/.cache/census_trade``; a falsy value disables the
+            disk cache.
+        cache_ttl_hours (float): How long a cached response stays fresh. Trade
+            data are released monthly, so the 24-hour default is conservative.
+        timeout (float): Per-request timeout in seconds.
+        requests_per_second (float | None): Client-side throttle for network
+            requests (cache hits are never throttled); ``None`` disables it.
+        session (requests.Session | None): Optional pre-configured session, used
+            as passed. When omitted a new one with the package User-Agent is made.
+    """
+
+    # The async client, set below once AsyncCensusTrade is defined.
+    AsyncAPI: ClassVar[type[AsyncCensusTrade]]
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        cache_dir: str | Path | None = None,
+        cache_ttl_hours: float = 24.0,
+        timeout: float = 120.0,
+        requests_per_second: float | None = 5.0,
+        session: requests.Session | None = None,
+    ) -> None:
+        """
+        Initialise the client; no network access happens here.
+
+        Args:
+            api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
+            cache_dir (str | Path | None): Where to cache responses, or a falsy
+                value to disable the disk cache.
+            cache_ttl_hours (float): Freshness window for cached responses.
+            timeout (float): Per-request timeout in seconds.
+            requests_per_second (float | None): Network-request throttle, or
+                ``None`` to disable it.
+            session (requests.Session | None): Optional HTTP session, used as-is.
+        """
+        super().__init__(
+            api_key, cache_dir, cache_ttl_hours, timeout, requests_per_second
+        )
+        if session is None:
+            session = requests.Session()
+            session.headers["User-Agent"] = _USER_AGENT
+        self.session = session
+
+    # ------------------------------------------------------------------ #
+    # HTTP + cache
+    # ------------------------------------------------------------------ #
+    def _throttle(self) -> None:
+        """Sleep just enough to respect the configured requests-per-second cap."""
+        if not self._min_request_interval:
+            return
+        wait = self._min_request_interval - (
+            time.monotonic() - self._last_request_monotonic
+        )
+        if wait > 0:
+            _log.debug("Throttling: sleeping %.3fs", wait)
+            time.sleep(wait)
+        self._last_request_monotonic = time.monotonic()
+
+    def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
+        """
+        Perform one GET against the API and return the decoded JSON payload.
+
+        Serves a fresh cached payload when one exists; otherwise calls the API
+        and caches the result. The Census API answers "no rows" with HTTP 204 and
+        an empty body, which is returned as an empty list. Errors come back as
+        plain text with a 4xx status, or as an HTML page for a bad key; both are
+        raised as :class:`RuntimeError` with the API key removed.
+
+        Args:
+            path (str): Path below the base URL (an endpoint, or its
+                ``variables.json``).
+            params (Sequence[tuple[str, str]]): Query parameters as (name, value)
+                pairs, including ``key`` for data queries.
+
+        Returns:
+            _Payload: The decoded payload (a list of rows, or a metadata dict).
+
+        Raises:
+            RuntimeError: On a network failure (error statuses and non-JSON
+                bodies also raise it, via ``_decode``).
+        """
+        cache_file = _cache_path(self.cache_dir, path, params)
+        cached = _read_cache(cache_file, self.cache_ttl_seconds, path)
+        if cached is not None:
+            return cached
+
+        self._throttle()
+        _log.debug("GET %s %s", path, _loggable(params))
+        started = time.monotonic()
+        try:
+            resp = self.session.get(
+                _BASE_URL + path, params=list(params), timeout=self.timeout
+            )
+        except requests.RequestException as exc:
+            # requests puts the full URL, key included, in its messages.
+            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
+            raise RuntimeError(msg) from None
+        _log.debug(
+            "HTTP %s for %s in %.2fs",
+            resp.status_code,
+            path,
+            time.monotonic() - started,
+        )
+        payload = _decode(resp.status_code, resp.text, resp.json, self.api_key)
+        if cache_file:
+            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    # ------------------------------------------------------------------ #
+    # Metadata
+    # ------------------------------------------------------------------ #
+    def variables(self, endpoint: str) -> pd.DataFrame:
+        """
+        List an endpoint's variables (public metadata; no key needed).
+
+        Args:
+            endpoint (str): An endpoint such as ``"imports/hs"``.
+
+        Returns:
+            pd.DataFrame: One row per variable with its label, type and whether
+            it can be used as a predicate, sorted by name.
+        """
+        name = self._check_endpoint(endpoint)
+        return self._variables_frame(self._request(f"{name}/variables.json", []))
+
+    # ------------------------------------------------------------------ #
+    # Data
+    # ------------------------------------------------------------------ #
+    def _get_frame(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = None,
+        commodity: str | None = None,
+        level: str | None = None,
+        country: str | None = None,
+        start: str = "2014-01",
+        end: str | None = None,
+        predicates: Mapping[str, str] | None = None,
+        countries_only: bool = False,
+        *,
+        tidy: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Do the work of :meth:`get_data`, always returning pandas.
+
+        Args:
+            endpoint (str): As for :meth:`get_data`.
+            variables (str | Sequence[str] | None): As for :meth:`get_data`.
+            commodity (str | None): As for :meth:`get_data`.
+            level (str | None): As for :meth:`get_data`.
+            country (str | None): As for :meth:`get_data`.
+            start (str): As for :meth:`get_data`.
+            end (str | None): As for :meth:`get_data`.
+            predicates (Mapping[str, str] | None): As for :meth:`get_data`.
+            countries_only (bool): As for :meth:`get_data`.
+            tidy (bool): As for :meth:`get_data`.
+
+        Returns:
+            pd.DataFrame: The rows.
+        """
+        plan = self._plan(
+            endpoint, variables, commodity, level, country, start, end, predicates
+        )
+        payloads = [self._request(plan.name, params) for params in plan.requests]
+        return self._assemble(plan, payloads, countries_only=countries_only, tidy=tidy)
+
+    @overload
+    def get_data(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = ...,
+        commodity: str | None = ...,
+        level: str | None = ...,
+        country: str | None = ...,
+        start: str = ...,
+        end: str | None = ...,
+        predicates: Mapping[str, str] | None = ...,
+        countries_only: bool = ...,
+        *,
+        tidy: bool = ...,
+        as_polars: Literal[False] = ...,
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def get_data(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = ...,
+        commodity: str | None = ...,
+        level: str | None = ...,
+        country: str | None = ...,
+        start: str = ...,
+        end: str | None = ...,
+        predicates: Mapping[str, str] | None = ...,
+        countries_only: bool = ...,
+        *,
+        tidy: bool = ...,
+        as_polars: Literal[True],
+    ) -> pl.DataFrame: ...
+
     def get_data(
         self,
         endpoint: str,
@@ -740,7 +1523,10 @@ class CensusTrade:
         end: str | None = None,
         predicates: Mapping[str, str] | None = None,
         countries_only: bool = False,
-    ) -> pd.DataFrame:
+        *,
+        tidy: bool = False,
+        as_polars: bool = False,
+    ) -> pd.DataFrame | pl.DataFrame:
         """
         Fetch monthly trade rows into a tidy DataFrame.
 
@@ -764,57 +1550,33 @@ class CensusTrade:
                 the API as-is, for example ``{"DISTRICT": "13"}``.
             countries_only (bool): Drop regional groupings and totals
                 (:func:`drop_aggregates`).
+            tidy (bool): Return the long frame instead: ``date``, the
+                dimensions (``flow``, ``classification``, ``commodity_level``,
+                ``commodity_code``, ``commodity_name``, ``country_code``,
+                ``country_name``, plus any other code column such as
+                ``district``), ``variable`` (the measure id, e.g.
+                ``GEN_VAL_MO``), ``value`` and ``unit`` (``USD``, ``kg`` or
+                the quantity unit).
+            as_polars (bool): Return a polars DataFrame (needs the ``polars``
+                extra).
 
         Returns:
-            pd.DataFrame: The rows, oldest first; empty when the API has none.
+            pd.DataFrame | pl.DataFrame: The rows, oldest first; empty when the
+            API has none.
         """
-        name = self._check_endpoint(endpoint)
-        if variables is None:
-            wanted = self._default_variables(name)
-        elif isinstance(variables, str):
-            wanted = [v.strip() for v in variables.split(",") if v.strip()]
-        else:
-            wanted = list(variables)
-        filters: list[tuple[str, str]] = []
-        if commodity is not None:
-            filters.append((_ENDPOINTS[name][0], str(commodity)))
-        if level is not None:
-            filters.append(("COMM_LVL", level))
-        if country is not None:
-            filters.append(("CTY_CODE", str(country)))
-        filters += [(k, str(v)) for k, v in (predicates or {}).items()]
-
-        frames = []
-        spans = _time_chunks(start, end or start)
-        for number, span in enumerate(spans, start=1):
-            params = [
-                ("get", ",".join(wanted)),
-                *filters,
-                ("time", span),
-                *self._key_params(),
-            ]
-            rows = self._request(name, params)
-            chunk = _rows_to_frame(rows if isinstance(rows, list) else [])
-            _log.debug(
-                "%s: request %d of %d (%s), %d rows",
-                name,
-                number,
-                len(spans),
-                span,
-                len(chunk),
-            )
-            frames.append(chunk)
-        frames = [f for f in frames if not f.empty]
-        if not frames:
-            frame = pd.DataFrame(columns=["date", *wanted])
-        else:
-            frame = _tidy(pd.concat(frames, ignore_index=True))
-            if countries_only:
-                frame = drop_aggregates(frame)
-        _log.info(
-            "Fetched %d rows from %s in %d request(s)", len(frame), name, len(spans)
+        frame = self._get_frame(
+            endpoint,
+            variables,
+            commodity,
+            level,
+            country,
+            start,
+            end,
+            predicates,
+            countries_only,
+            tidy=tidy,
         )
-        return frame
+        return _as_polars(frame) if as_polars else frame
 
     # ------------------------------------------------------------------ #
     # Writers
@@ -826,13 +1588,13 @@ class CensusTrade:
         Args:
             path (str | Path): Destination file.
             endpoint (str): An endpoint such as ``"imports/hs"``.
-            **kwargs (Any): Passed to :meth:`get_data`.
+            **kwargs (Any): Passed to :meth:`get_data` (``tidy`` included).
 
         Returns:
             Path: The path written.
         """
         out = Path(path)
-        frame = self.get_data(endpoint, **kwargs)
+        frame = self._get_frame(endpoint, **kwargs)
         frame.to_csv(out, index=False)
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
@@ -844,13 +1606,13 @@ class CensusTrade:
         Args:
             path (str | Path): Destination ``.xlsx`` file.
             endpoint (str): An endpoint such as ``"imports/hs"``.
-            **kwargs (Any): Passed to :meth:`get_data`.
+            **kwargs (Any): Passed to :meth:`get_data` (``tidy`` included).
 
         Returns:
             Path: The path written.
         """
         out = Path(path)
-        frame = self.get_data(endpoint, **kwargs)
+        frame = self._get_frame(endpoint, **kwargs)
         frame.to_excel(out, index=False)
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
@@ -862,13 +1624,13 @@ class CensusTrade:
         Args:
             path (str | Path): Destination ``.parquet`` file.
             endpoint (str): An endpoint such as ``"imports/hs"``.
-            **kwargs (Any): Passed to :meth:`get_data`.
+            **kwargs (Any): Passed to :meth:`get_data` (``tidy`` included).
 
         Returns:
             Path: The path written.
         """
         out = Path(path)
-        frame = self.get_data(endpoint, **kwargs)
+        frame = self._get_frame(endpoint, **kwargs)
         frame.to_parquet(out, index=False)
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
@@ -880,16 +1642,448 @@ class CensusTrade:
         Args:
             path (str | Path): Destination ``.json`` file.
             endpoint (str): An endpoint such as ``"imports/hs"``.
-            **kwargs (Any): Passed to :meth:`get_data`.
+            **kwargs (Any): Passed to :meth:`get_data` (``tidy`` included).
 
         Returns:
             Path: The path written.
         """
         out = Path(path)
-        frame = self.get_data(endpoint, **kwargs)
+        frame = self._get_frame(endpoint, **kwargs)
         frame.to_json(out, orient="records", date_format="iso", indent=2)
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
+
+    # ------------------------------------------------------------------ #
+    # Incremental update
+    # ------------------------------------------------------------------ #
+    def new_observations(
+        self,
+        existing: pd.DataFrame | str | Path,
+        endpoint: str,
+        *,
+        include_revisions: bool = True,
+        **kwargs: Any,
+    ) -> pd.DataFrame:
+        """
+        Fetch only the rows missing from what is already held.
+
+        The file-free building block of :meth:`update_csv`: it fetches the
+        query and returns the rows whose key (``time`` and the code columns;
+        in the tidy shape the dimension codes, ``variable`` and ``date``) is
+        not in ``existing``, plus, with ``include_revisions``, rows whose
+        values changed.
+
+        Args:
+            existing (pd.DataFrame | str | Path): The rows held, or a CSV of
+                them (a missing file counts as empty).
+            endpoint (str): An endpoint such as ``"imports/hs"``.
+            include_revisions (bool): Also return revised rows.
+            **kwargs (Any): Passed to :meth:`get_data` (``commodity``,
+                ``start``, ``tidy``...), matching how ``existing`` was fetched.
+
+        Returns:
+            pd.DataFrame: The new (and revised) rows; empty when up to date.
+        """
+        fresh = self._get_frame(endpoint, **kwargs)
+        held = _coerce_existing(existing, fresh)
+        new = _select_new(fresh, held, include_revisions=include_revisions)
+        _log.info(
+            "%s: %d new/revised rows versus the existing extract", endpoint, len(new)
+        )
+        return new
+
+    def update_csv(
+        self, path: str | Path, endpoint: str, **kwargs: Any
+    ) -> pd.DataFrame:
+        """
+        Create or update a CSV with new and revised rows.
+
+        The first run (no file yet) writes the whole extract. Later runs fetch
+        the query again and upsert on the row key (see
+        :meth:`new_observations`): revised values overwrite the stored ones,
+        new rows are added and rows the fresh pull does not cover are kept. If
+        nothing changed the file is left untouched. Works in the default and
+        the ``tidy=True`` shape (use the same one on every run).
+
+        Args:
+            path (str | Path): The CSV.
+            endpoint (str): An endpoint such as ``"imports/hs"``.
+            **kwargs (Any): Passed to :meth:`get_data`.
+
+        Returns:
+            pd.DataFrame: The rows added or revised (everything on the first
+            run); empty when the file was already up to date.
+        """
+        target = Path(path)
+        fresh = self._get_frame(endpoint, **kwargs)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fresh.to_csv(target, index=False)
+            _log.info("Created %s with %d rows", target, len(fresh))
+            return fresh
+        held = _read_existing(target, fresh)
+        changed = _select_new(fresh, held)
+        if changed.empty:
+            _log.info("%s is already up to date", target)
+            return changed
+        combined = _upsert(held, fresh)
+        combined.to_csv(target, index=False)
+        _log.info(
+            "Upserted %d new/revised rows into %s (%d rows total)",
+            len(changed),
+            target,
+            len(combined),
+        )
+        return changed
+
+
+class AsyncCensusTrade(_CensusBase):
+    """
+    Async counterpart of :class:`CensusTrade`, backed by ``httpx.AsyncClient``.
+
+    Mirrors the read surface of :class:`CensusTrade`: :meth:`endpoints`,
+    :meth:`variables` and :meth:`get_data`, with the same arguments (``tidy``
+    and ``as_polars`` included) and the same rows. The yearly requests of one
+    query run concurrently, at most ``max_concurrency`` at a time, while the
+    throttle still spaces network requests. The disk cache (directory, file
+    format, key-free file names) is shared with the sync client, as are the
+    User-Agent, the error handling and the log lines.
+
+    Use it as an async context manager so the HTTP client is closed (or call
+    :meth:`aclose`)::
+
+        async with AsyncCensusTrade() as ct:
+            coffee, cocoa = await asyncio.gather(
+                ct.get_data(
+                    "imports/hs", commodity="090111", start="2015-01", end="2024-12"
+                ),
+                ct.get_data(
+                    "imports/hs", commodity="180100", start="2015-01", end="2024-12"
+                ),
+            )
+
+    It is also reachable as ``CensusTrade.AsyncAPI``.
+
+    Args:
+        api_key (str | None): Census API key, or ``None`` to read
+            ``CENSUS_API_KEY``.
+        cache_dir (str | Path | None): Directory for cached raw responses;
+            ``None`` means ``~/.cache/census_trade`` (shared with
+            :class:`CensusTrade`), any other falsy value disables the cache.
+        cache_ttl_hours (float): How long a cached response stays fresh.
+        timeout (float): Per-request timeout in seconds.
+        requests_per_second (float | None): Network-request throttle, or
+            ``None`` to disable it.
+        client (httpx.AsyncClient | None): HTTP client to reuse; it is never
+            closed by this object. By default one is created on first use and
+            closed by :meth:`aclose`.
+        max_concurrency (int): Most requests in flight at once.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        cache_dir: str | Path | None = None,
+        cache_ttl_hours: float = 24.0,
+        timeout: float = 120.0,
+        requests_per_second: float | None = 5.0,
+        client: httpx.AsyncClient | None = None,
+        max_concurrency: int = _MAX_CONCURRENCY,
+    ) -> None:
+        """
+        Initialise the async client; no network access happens here.
+
+        Args:
+            api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
+            cache_dir (str | Path | None): Where to cache responses, or a falsy
+                value to disable the disk cache.
+            cache_ttl_hours (float): Freshness window for cached responses.
+            timeout (float): Per-request timeout in seconds.
+            requests_per_second (float | None): Network-request throttle, or
+                ``None`` to disable it.
+            client (httpx.AsyncClient | None): Optional HTTP client, used as-is.
+            max_concurrency (int): Most requests in flight at once.
+
+        Raises:
+            ValueError: If ``max_concurrency`` is below 1.
+        """
+        super().__init__(
+            api_key, cache_dir, cache_ttl_hours, timeout, requests_per_second
+        )
+        if max_concurrency < 1:
+            msg = f"max_concurrency must be at least 1, not {max_concurrency}"
+            raise ValueError(msg)
+        self.max_concurrency = max_concurrency
+        # A caller-supplied client is never closed here; a lazily created one is.
+        self._client = client
+        self._owns_client = client is None
+        # Monotonic time of the next free request slot (see _throttle).
+        self._next_slot: float | None = None
+
+    async def __aenter__(self) -> AsyncCensusTrade:  # ruff: ignore[non-self-return-type] - concrete class is fine
+        """
+        Enter the async context.
+
+        Returns:
+            AsyncCensusTrade: This client.
+        """
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Close the HTTP client this object created, on leaving the context."""
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the HTTP client if this object created it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    def _http(self) -> httpx.AsyncClient:
+        """
+        Return the HTTP client, creating it on first use.
+
+        Returns:
+            httpx.AsyncClient: The client.
+        """
+        if self._client is None:
+            self._client = httpx.AsyncClient(headers={"User-Agent": _USER_AGENT})
+            self._owns_client = True
+        return self._client
+
+    # ------------------------------------------------------------------ #
+    # HTTP + cache
+    # ------------------------------------------------------------------ #
+    async def _throttle(self) -> None:
+        """
+        Wait (without blocking the loop) to respect the requests-per-second cap.
+
+        Each request books the next free slot before it waits, so concurrent
+        requests queue up behind each other rather than all waiting the same
+        amount; the first request never waits.
+        """
+        if not self._min_request_interval:
+            return
+        now = time.monotonic()
+        slot = now if self._next_slot is None else max(now, self._next_slot)
+        self._next_slot = slot + self._min_request_interval
+        wait = slot - now
+        if wait > 0:
+            _log.debug("Throttling: sleeping %.3fs", wait)
+            await _asleep(wait)
+
+    async def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
+        """
+        Perform one async GET and return the decoded JSON payload.
+
+        The async twin of :meth:`CensusTrade._request`: the same cache, throttle,
+        HTTP 204 handling and errors, with the key removed from every message.
+
+        Args:
+            path (str): Path below the base URL.
+            params (Sequence[tuple[str, str]]): Query parameters, including
+                ``key`` for data queries.
+
+        Returns:
+            _Payload: The decoded payload (a list of rows, or a metadata dict).
+
+        Raises:
+            RuntimeError: On a network failure (error statuses and non-JSON
+                bodies also raise it, via ``_decode``).
+        """
+        cache_file = _cache_path(self.cache_dir, path, params)
+        cached = _read_cache(cache_file, self.cache_ttl_seconds, path)
+        if cached is not None:
+            return cached
+
+        await self._throttle()
+        _log.debug("GET %s %s", path, _loggable(params))
+        started = time.monotonic()
+        try:
+            resp = await self._http().get(
+                _BASE_URL + path, params=list(params), timeout=self.timeout
+            )
+        except httpx.HTTPError as exc:
+            # httpx may put the full URL, key included, in its messages.
+            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
+            raise RuntimeError(msg) from None
+        _log.debug(
+            "HTTP %s for %s in %.2fs",
+            resp.status_code,
+            path,
+            time.monotonic() - started,
+        )
+        payload = _decode(resp.status_code, resp.text, resp.json, self.api_key)
+        if cache_file:
+            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    # ------------------------------------------------------------------ #
+    # Metadata
+    # ------------------------------------------------------------------ #
+    async def variables(self, endpoint: str) -> pd.DataFrame:
+        """
+        List an endpoint's variables (async :meth:`CensusTrade.variables`).
+
+        Args:
+            endpoint (str): An endpoint such as ``"imports/hs"``.
+
+        Returns:
+            pd.DataFrame: One row per variable, sorted by name.
+        """
+        name = self._check_endpoint(endpoint)
+        return self._variables_frame(await self._request(f"{name}/variables.json", []))
+
+    # ------------------------------------------------------------------ #
+    # Data
+    # ------------------------------------------------------------------ #
+    async def _get_frame(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = None,
+        commodity: str | None = None,
+        level: str | None = None,
+        country: str | None = None,
+        start: str = "2014-01",
+        end: str | None = None,
+        predicates: Mapping[str, str] | None = None,
+        countries_only: bool = False,
+        *,
+        tidy: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Do the work of :meth:`get_data`, always returning pandas.
+
+        Args:
+            endpoint (str): As for :meth:`CensusTrade.get_data`.
+            variables (str | Sequence[str] | None): As for
+                :meth:`CensusTrade.get_data`.
+            commodity (str | None): As for :meth:`CensusTrade.get_data`.
+            level (str | None): As for :meth:`CensusTrade.get_data`.
+            country (str | None): As for :meth:`CensusTrade.get_data`.
+            start (str): As for :meth:`CensusTrade.get_data`.
+            end (str | None): As for :meth:`CensusTrade.get_data`.
+            predicates (Mapping[str, str] | None): As for
+                :meth:`CensusTrade.get_data`.
+            countries_only (bool): As for :meth:`CensusTrade.get_data`.
+            tidy (bool): As for :meth:`CensusTrade.get_data`.
+
+        Returns:
+            pd.DataFrame: The rows.
+        """
+        plan = self._plan(
+            endpoint, variables, commodity, level, country, start, end, predicates
+        )
+        gate = asyncio.Semaphore(self.max_concurrency)
+
+        async def one(params: list[tuple[str, str]]) -> _Payload:
+            """
+            Fetch one yearly request once a slot is free.
+
+            Args:
+                params (list[tuple[str, str]]): The request's parameters.
+
+            Returns:
+                _Payload: The decoded payload.
+            """
+            async with gate:
+                return await self._request(plan.name, params)
+
+        # gather keeps the payloads in request (year) order.
+        payloads = await asyncio.gather(*(one(params) for params in plan.requests))
+        return self._assemble(plan, payloads, countries_only=countries_only, tidy=tidy)
+
+    @overload
+    async def get_data(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = ...,
+        commodity: str | None = ...,
+        level: str | None = ...,
+        country: str | None = ...,
+        start: str = ...,
+        end: str | None = ...,
+        predicates: Mapping[str, str] | None = ...,
+        countries_only: bool = ...,
+        *,
+        tidy: bool = ...,
+        as_polars: Literal[False] = ...,
+    ) -> pd.DataFrame: ...
+
+    @overload
+    async def get_data(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = ...,
+        commodity: str | None = ...,
+        level: str | None = ...,
+        country: str | None = ...,
+        start: str = ...,
+        end: str | None = ...,
+        predicates: Mapping[str, str] | None = ...,
+        countries_only: bool = ...,
+        *,
+        tidy: bool = ...,
+        as_polars: Literal[True],
+    ) -> pl.DataFrame: ...
+
+    async def get_data(
+        self,
+        endpoint: str,
+        variables: str | Sequence[str] | None = None,
+        commodity: str | None = None,
+        level: str | None = None,
+        country: str | None = None,
+        start: str = "2014-01",
+        end: str | None = None,
+        predicates: Mapping[str, str] | None = None,
+        countries_only: bool = False,
+        *,
+        tidy: bool = False,
+        as_polars: bool = False,
+    ) -> pd.DataFrame | pl.DataFrame:
+        """
+        Fetch monthly trade rows (async :meth:`CensusTrade.get_data`).
+
+        The yearly requests run concurrently (at most ``max_concurrency`` at a
+        time); the rows equal the sync client's.
+
+        Args:
+            endpoint (str): As for :meth:`CensusTrade.get_data`.
+            variables (str | Sequence[str] | None): As for
+                :meth:`CensusTrade.get_data`.
+            commodity (str | None): As for :meth:`CensusTrade.get_data`.
+            level (str | None): As for :meth:`CensusTrade.get_data`.
+            country (str | None): As for :meth:`CensusTrade.get_data`.
+            start (str): As for :meth:`CensusTrade.get_data`.
+            end (str | None): As for :meth:`CensusTrade.get_data`.
+            predicates (Mapping[str, str] | None): As for
+                :meth:`CensusTrade.get_data`.
+            countries_only (bool): As for :meth:`CensusTrade.get_data`.
+            tidy (bool): As for :meth:`CensusTrade.get_data`.
+            as_polars (bool): As for :meth:`CensusTrade.get_data`.
+
+        Returns:
+            pd.DataFrame | pl.DataFrame: The rows, as from
+            :meth:`CensusTrade.get_data`.
+        """
+        frame = await self._get_frame(
+            endpoint,
+            variables,
+            commodity,
+            level,
+            country,
+            start,
+            end,
+            predicates,
+            countries_only,
+            tidy=tidy,
+        )
+        return _as_polars(frame) if as_polars else frame
+
+
+# The async client is also reachable as ``CensusTrade.AsyncAPI``.
+CensusTrade.AsyncAPI = AsyncCensusTrade
 
 
 class _PlainFormatter(logging.Formatter):
@@ -1063,6 +2257,7 @@ class _Cli:
         start: str = "2014-01",
         end: str | None = None,
         countries_only: bool = False,
+        tidy: bool = False,
     ) -> str:
         """
         Fetch rows and print them.
@@ -1076,6 +2271,7 @@ class _Cli:
             start (str): First month, ``YYYY-MM``.
             end (str | None): Last month, ``YYYY-MM``.
             countries_only (bool): Drop regional groupings and totals.
+            tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
         Returns:
             str: The rows rendered as text.
@@ -1089,6 +2285,7 @@ class _Cli:
             start=str(start),
             end=None if end is None else str(end),
             countries_only=countries_only,
+            tidy=tidy,
         )
         return frame.to_string(index=False)
 
@@ -1123,6 +2320,7 @@ class _Cli:
         start: str = "2014-01",
         end: str | None = None,
         countries_only: bool = False,
+        tidy: bool = False,
     ) -> str:
         """
         Fetch rows and write them to CSV.
@@ -1137,6 +2335,7 @@ class _Cli:
             start (str): First month, ``YYYY-MM``.
             end (str | None): Last month, ``YYYY-MM``.
             countries_only (bool): Drop regional groupings and totals.
+            tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
         Returns:
             str: A status line naming the file.
@@ -1152,6 +2351,7 @@ class _Cli:
             start=start,
             end=end,
             countries_only=countries_only,
+            tidy=tidy,
         )
 
     def to_parquet(
@@ -1165,6 +2365,7 @@ class _Cli:
         start: str = "2014-01",
         end: str | None = None,
         countries_only: bool = False,
+        tidy: bool = False,
     ) -> str:
         """
         Fetch rows and write them to Parquet.
@@ -1179,6 +2380,7 @@ class _Cli:
             start (str): First month, ``YYYY-MM``.
             end (str | None): Last month, ``YYYY-MM``.
             countries_only (bool): Drop regional groupings and totals.
+            tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
         Returns:
             str: A status line naming the file.
@@ -1194,7 +2396,54 @@ class _Cli:
             start=start,
             end=end,
             countries_only=countries_only,
+            tidy=tidy,
         )
+
+    def update_csv(
+        self,
+        path: str,
+        endpoint: str,
+        variables: str | None = None,
+        commodity: str | None = None,
+        level: str | None = None,
+        country: str | None = None,
+        start: str = "2014-01",
+        end: str | None = None,
+        countries_only: bool = False,
+        tidy: bool = False,
+    ) -> str:
+        """
+        Create or update a CSV with new and revised rows (upsert on the row key).
+
+        Args:
+            path (str): The CSV (a bare name goes to ``outputs/``).
+            endpoint (str): An endpoint such as ``imports/hs``.
+            variables (str | None): Comma-separated variables; omit for defaults.
+            commodity (str | None): Classification code.
+            level (str | None): Classification level.
+            country (str | None): Partner country code.
+            start (str): First month, ``YYYY-MM``.
+            end (str | None): Last month, ``YYYY-MM``.
+            countries_only (bool): Drop regional groupings and totals.
+            tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
+
+        Returns:
+            str: How many rows were added or revised, and where.
+        """
+        target = self._resolve_out(path)
+        changed = self._ct.update_csv(
+            target,
+            endpoint,
+            variables=variables,
+            commodity=None if commodity is None else str(commodity),
+            level=level,
+            country=None if country is None else str(country),
+            start=str(start),
+            end=None if end is None else str(end),
+            countries_only=countries_only,
+            tidy=tidy,
+        )
+        return f"Wrote {len(changed):,} new/revised rows -> {target}"
 
 
 def main() -> None:

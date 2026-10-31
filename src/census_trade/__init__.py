@@ -8,6 +8,8 @@ are re-exported here, so ``from census_trade import CensusTrade`` is enough.
 Exports:
     CensusTrade: The client for listing endpoints and variables and downloading
         monthly trade data.
+    AsyncCensusTrade: Its async twin over ``httpx``, with concurrent yearly
+        requests and the same disk cache.
     add_freight_metrics: Adds freight and unit-value measures to import data.
     drop_aggregates: Keeps individual partner countries, dropping groupings.
     main: Entry point for the ``python-fire`` command-line interface.
@@ -15,6 +17,18 @@ Exports:
 
 from __future__ import annotations
 
-from census_trade.core import CensusTrade, add_freight_metrics, drop_aggregates, main
+from census_trade.core import (
+    AsyncCensusTrade,
+    CensusTrade,
+    add_freight_metrics,
+    drop_aggregates,
+    main,
+)
 
-__all__ = ["CensusTrade", "add_freight_metrics", "drop_aggregates", "main"]
+__all__ = [
+    "AsyncCensusTrade",
+    "CensusTrade",
+    "add_freight_metrics",
+    "drop_aggregates",
+    "main",
+]

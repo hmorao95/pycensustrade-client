@@ -66,8 +66,10 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
 - **Exceptions**: assign the message to a `msg` variable, then `raise` (ruff
   `EM`). User-facing messages are fine.
 - **HTTP**: every request goes through the single `CensusTrade._request` choke
-  point, which handles caching, throttling, HTTP 204 (no rows) and error
-  responses. Tests stub `session.get`; never hit the network in tests.
+  point (`AsyncCensusTrade._request` for the async client), which handles
+  caching, throttling, HTTP 204 (no rows) and error responses through the
+  shared `_read_cache` / `_decode` helpers. Tests stub `session.get` (an
+  `httpx.MockTransport` client for async); never hit the network in tests.
 - **Secrets**: the API key is never logged, written to a file, or included in a
   cache filename (the cache key strips it out). The Census API carries the key in
   the request URL, so every error message passes through `_redact`. Keep it that

@@ -54,6 +54,9 @@ cd census-trade-api
 uv sync
 ```
 
+For `as_polars=True`, add the optional extra: `pip install "census-trade-api[polars]"`
+(or `uv sync --extra polars`).
+
 Set your key for the session.
 
 PowerShell:
@@ -108,6 +111,74 @@ ct.to_csv(
 Any other predicate the API accepts can be passed through `predicates`, for
 example `predicates={"DISTRICT": "13"}`.
 
+### Tidy output
+
+`get_data` (and the writers, which forward their arguments) takes `tidy=True`
+for a long frame: `date` (first day of the month), the dimensions `flow`
+(`imports` / `exports`), `classification` (`hs`, `naics`, `enduse`),
+`commodity_level`, `commodity_code`, `commodity_name`, `country_code`,
+`country_name`, then any other code column the query added (lower-cased, such
+as `district`), followed by `variable` (the measure id, e.g. `GEN_VAL_MO`),
+`value` and `unit` (`USD` for values, charges and duties, `kg` for shipping
+weights, the row's `UNIT_QY1` / `UNIT_QY2` for quantities). Codes stay text, so
+`"0003"` and `"090111"` keep their zeros. The default output is unchanged.
+
+```python
+long = ct.get_data(
+    "imports/hs", commodity="090111", start="2023-01", end="2024-12", tidy=True
+)
+```
+
+### Polars
+
+`as_polars=True` returns a `polars.DataFrame` (tidy or not). polars is an
+optional extra: `pip install "census-trade-api[polars]"`.
+
+### Incremental updates
+
+`update_csv` keeps a CSV current: the first run writes the whole extract; later
+runs fetch the query again and upsert on the row key (`time` and the code
+columns, or in the tidy shape the dimension codes, `variable` and `date`), so
+revised values overwrite stored ones, new months are added, rows outside the
+new fetch are kept, and an unchanged file is left alone. It returns the new and
+revised rows. `new_observations` returns the same delta without a file.
+
+```python
+ct.update_csv(
+    "coffee.csv", "imports/hs", commodity="090111", start="2024-01", end="2025-12"
+)
+delta = ct.new_observations(
+    "coffee.csv", "imports/hs", commodity="090111", start="2024-01", end="2025-12"
+)
+```
+
+### Parquet
+
+`to_parquet` (and `to_csv`, `to_excel`, `to_json`) accept `tidy=True` too.
+
+### Async
+
+`AsyncCensusTrade` (also `CensusTrade.AsyncAPI`) has the same `endpoints`,
+`variables` and `get_data`, over `httpx`. The yearly requests of one query run
+concurrently, at most `max_concurrency` (default 4) at a time, behind the same
+throttle; the disk cache is shared with the sync client.
+
+```python
+import asyncio
+
+from census_trade import AsyncCensusTrade
+
+
+async def main():
+    async with AsyncCensusTrade(max_concurrency=4) as ct:
+        return await ct.get_data(
+            "imports/hs", commodity="090111", start="2010-01", end="2024-12"
+        )
+
+
+coffee = asyncio.run(main())
+```
+
 ## Command line
 
 ```bash
@@ -116,6 +187,8 @@ uv run census-trade variables imports/hs
 uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-03 --countries-only
 uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2014-01 --end 2024-12
 uv run census-trade to-parquet coffee.parquet --endpoint imports/hs --commodity 090111 --level HS6
+uv run census-trade get-data imports/hs --commodity 090111 --start 2024-01 --tidy
+uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
 ```
 
 A bare filename is written under `outputs/`.

@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Opt-in `tidy=True` on `get_data` (forwarded by the writers; CLI `--tidy`): a
+  long frame of `date`, the dimensions `flow`, `classification`,
+  `commodity_level`, `commodity_code`, `commodity_name`, `country_code`,
+  `country_name` (plus any other code column, e.g. `district`), `variable`,
+  `value` and `unit`. The default output is unchanged.
+- Opt-in `as_polars=True` on `get_data`, returning a polars DataFrame; polars is
+  an optional extra (`census-trade-api[polars]`).
+- `CensusTrade.update_csv` and `CensusTrade.new_observations`: upsert new and
+  revised rows into a CSV (or return them), in the default or the tidy shape;
+  CLI `update-csv`.
+- `AsyncCensusTrade` (also `CensusTrade.AsyncAPI`), an async client over `httpx`
+  with `endpoints`, `variables` and `get_data`; the yearly requests of a query
+  run concurrently, at most `max_concurrency` (default 4) at a time, behind the
+  same throttle, and share the sync client's disk cache. `httpx` is now a
+  runtime dependency, and the key redaction filter also sits on its logger
+  (which logs request URLs, key included, at INFO).
+
 - Logging: the library now logs to the `census_trade` logger (silent by default
   via a `NullHandler`). Requests with status and timing, cache hits and expiries,
   throttle sleeps and each yearly request are logged at DEBUG; a summary per
