@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+
+- Logging: the library now logs to the `census_trade` logger (silent by default
+  via a `NullHandler`). Requests with status and timing, cache hits and expiries,
+  throttle sleeps and each yearly request are logged at DEBUG; a summary per
+  fetch and export at INFO.
+- CLI flags `--log-level` (colored console output on stderr, via `colorlog`) and
+  `--log-file` (appends a full DEBUG log with timestamps), accepted with any
+  command. On a failed command the traceback goes to the log.
+
+### Changed
+
+- The key redaction filter now also sits on the package logger, masks any
+  `key=<value>` query parameter by pattern (even for a key no client has
+  registered), and registers the key when the client is created. Keys shorter
+  than 8 characters are no longer masked as plain text, so they cannot mangle
+  unrelated words; they are still masked inside URLs.
+- The filter also sits on `urllib3.util.retry`, which logs the full request URL
+  (key included) when a request is retried or given up on.
+
 ## [0.1.1] - 2026-10-26
 
 ### Security

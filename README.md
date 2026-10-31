@@ -137,6 +137,36 @@ Export endpoints report `ALL_VAL_MO` (value at the U.S. port) and the vessel,
 container and air values and weights, without charges. Run `variables` for the
 full list.
 
+## Logging
+
+The library logs to the `census_trade` logger and stays silent until you attach a
+handler. Requests (with status and timing), cache hits and expiries, throttle
+sleeps and each yearly request go out at `DEBUG`; one summary line per fetch or
+export goes out at `INFO`. The API key is never logged: it is left out of the
+package's own lines, and masked as `***` in the URLs that `urllib3` logs.
+
+```python
+import logging
+
+logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logging.getLogger("census_trade").setLevel(logging.INFO)
+```
+
+On the command line, two flags work with any command (before or after it):
+
+```bash
+# Colored log lines on stderr; stdout keeps only the command's output
+uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --log-level info
+
+# Also append a full DEBUG log with timestamps (bare names go to outputs/)
+uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --log-file census.log
+```
+
+`--log-level` takes `debug`, `info`, `warning` (the default, which keeps the
+CLI quiet) or `error`. When a command fails, the short error is printed as before
+and the full traceback goes to the log (visible with `--log-level debug`, always
+kept in `--log-file`).
+
 ## Development
 
 See [AGENTS.md](AGENTS.md) for the quality gate (ruff, codespell, deptry,

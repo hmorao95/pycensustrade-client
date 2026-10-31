@@ -59,9 +59,9 @@ from __future__ import annotations
 
 import hashlib  # Derives the on-disk cache filename from the request signature.
 import json  # Serialises the cache key and reads/writes cached JSON payloads.
-import logging  # Redacts the API key from urllib3's request logs.
+import logging  # Reports requests, cache hits and progress; redacts the key.
 import os  # Reads the CENSUS_API_KEY environment variable as a key fallback.
-import re  # Validates YYYY-MM month strings.
+import re  # Validates YYYY-MM months; masks the key parameter in logged URLs.
 import sys  # Writes clean CLI error messages to stderr.
 import time  # Freshness checks for cached files and the request throttle.
 from pathlib import Path  # Cross-platform filesystem paths for the cache/outputs.
@@ -139,14 +139,40 @@ _HS_EXPORT_EXTRA = ("QTY_1_MO", "UNIT_QY1")
 _NUMERIC_SUFFIXES = ("_MO", "_YR")
 
 
+# The package logger. As a library it only emits records; the NullHandler keeps
+# them silent until an application (or the CLI, see ``_configure_logging``)
+# attaches a handler, e.g. ``logging.getLogger("census_trade").setLevel("DEBUG")``.
+_log = logging.getLogger("census_trade")
+_log.addHandler(logging.NullHandler())
+
+# Levels accepted by the CLI's ``--log-level`` flag.
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+
+# Marks the handlers the CLI installs, so reconfiguring replaces them instead of
+# stacking duplicates.
+_CLI_HANDLER_FLAG = "_census_trade_cli_handler"
+
+# Matches the key's query parameter in a logged URL; group 1 keeps the name. The
+# word boundary keeps it from matching inside longer names such as ``api_key``.
+_KEY_PARAM = re.compile(r"(\bkey=)[^&\s\"']+")
+
+# Keys shorter than this are not registered for plain-text masking: replacing a
+# tiny string everywhere would mangle unrelated text. Real Census keys are 40
+# characters, and the pattern above still masks short keys inside URLs.
+_MIN_SECRET_LENGTH = 8
+
+
 class _RedactKeyFilter(logging.Filter):
     """
     Remove registered API keys from log records.
 
     At DEBUG level ``urllib3`` logs every request line, and the Census API
     carries the key in the URL. This filter sits on the
-    ``urllib3.connectionpool`` logger and rewrites any record that contains a
-    registered key, replacing it with ``***``. Records are never dropped, so
+    ``urllib3.connectionpool`` and ``urllib3.util.retry`` loggers (the latter
+    logs the URL when a request is retried) and on the package logger, as a safety
+    net) and rewrites any record that contains a key, replacing it with ``***``:
+    any ``key=<value>`` query parameter is masked by pattern, and every
+    registered key is masked wherever it appears. Records are never dropped, so
     applications keep their urllib3 debug output, minus the secret.
     """
 
@@ -165,20 +191,47 @@ class _RedactKeyFilter(logging.Filter):
         Returns:
             bool: Always ``True``: the record is kept, only its text changes.
         """
-        if self.secrets:
-            message = record.getMessage()
-            cleaned = message
-            for secret in self.secrets:
-                cleaned = cleaned.replace(secret, "***")
-            if cleaned != message:
-                # Freeze the cleaned text so later formatting cannot re-insert it.
-                record.msg, record.args = cleaned, ()
+        message = record.getMessage()
+        cleaned = _KEY_PARAM.sub(r"\1***", message)
+        for secret in self.secrets:
+            cleaned = cleaned.replace(secret, "***")
+        if cleaned != message:
+            # Freeze the cleaned text so later formatting cannot re-insert it.
+            record.msg, record.args = cleaned, ()
         return True
 
 
-# One filter instance for the process; every key a client uses is registered on it.
-_URLLIB3_FILTER = _RedactKeyFilter()
-logging.getLogger("urllib3.connectionpool").addFilter(_URLLIB3_FILTER)
+# One filter instance for the process; every key a client uses is registered on
+# it (see ``_register_secret``).
+_REDACT_FILTER = _RedactKeyFilter()
+for _name in ("urllib3.connectionpool", "urllib3.util.retry", "census_trade"):
+    logging.getLogger(_name).addFilter(_REDACT_FILTER)
+
+
+def _register_secret(api_key: str | None) -> None:
+    """
+    Register an API key with the redaction filter.
+
+    Args:
+        api_key (str | None): The key to scrub from logs; ``None`` or a key
+            shorter than ``_MIN_SECRET_LENGTH`` is ignored.
+    """
+    if api_key and len(api_key) >= _MIN_SECRET_LENGTH:
+        _REDACT_FILTER.secrets.add(api_key)
+
+
+def _loggable(params: Sequence[tuple[str, str]]) -> str:
+    """
+    Render request parameters for a log line, without the API key.
+
+    Args:
+        params (Sequence[tuple[str, str]]): Request parameters as (name, value)
+            pairs, possibly including ``key``.
+
+    Returns:
+        str: ``name=value`` pairs joined by ``&``, with ``key`` left out.
+    """
+    return "&".join(f"{k}={v}" for k, v in params if k != "key")
 
 
 def _redact(text: str, secret: str | None) -> str:
@@ -451,6 +504,7 @@ class CensusTrade:
             session (requests.Session | None): Optional HTTP session, used as-is.
         """
         self.api_key = api_key or os.environ.get(_ENV_KEY)
+        _register_secret(self.api_key)
         if cache_dir is None:
             cache_dir = Path.home() / ".cache" / "census_trade"
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -488,6 +542,7 @@ class CensusTrade:
             time.monotonic() - self._last_request_monotonic
         )
         if wait > 0:
+            _log.debug("Throttling: sleeping %.3fs", wait)
             time.sleep(wait)
         self._last_request_monotonic = time.monotonic()
 
@@ -518,10 +573,14 @@ class CensusTrade:
         if cache_file and cache_file.exists():
             age = time.time() - cache_file.stat().st_mtime
             if age < self.cache_ttl_seconds:
+                _log.debug("Cache hit: %s (age %.0fs)", path, age)
                 cached: _Payload = json.loads(cache_file.read_text("utf-8"))
                 return cached
+            _log.debug("Cache expired: %s (age %.0fs)", path, age)
 
         self._throttle()
+        _log.debug("GET %s %s", path, _loggable(params))
+        started = time.monotonic()
         try:
             resp = self.session.get(
                 _BASE_URL + path, params=list(params), timeout=self.timeout
@@ -530,6 +589,12 @@ class CensusTrade:
             # requests puts the full URL, key included, in its messages.
             msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
             raise RuntimeError(msg) from None
+        _log.debug(
+            "HTTP %s for %s in %.2fs",
+            resp.status_code,
+            path,
+            time.monotonic() - started,
+        )
 
         if resp.status_code == 204 or not resp.text.strip():  # ruff: ignore[magic-value-comparison] - HTTP 204 No Content
             payload: _Payload = []
@@ -574,7 +639,7 @@ class CensusTrade:
             raise ValueError(msg)
         # Registered here rather than in __init__ so a key assigned after
         # construction is covered too.
-        _URLLIB3_FILTER.secrets.add(self.api_key)
+        _register_secret(self.api_key)
         return [("key", self.api_key)]
 
     @staticmethod
@@ -720,7 +785,8 @@ class CensusTrade:
         filters += [(k, str(v)) for k, v in (predicates or {}).items()]
 
         frames = []
-        for span in _time_chunks(start, end or start):
+        spans = _time_chunks(start, end or start)
+        for number, span in enumerate(spans, start=1):
             params = [
                 ("get", ",".join(wanted)),
                 *filters,
@@ -728,12 +794,27 @@ class CensusTrade:
                 *self._key_params(),
             ]
             rows = self._request(name, params)
-            frames.append(_rows_to_frame(rows if isinstance(rows, list) else []))
+            chunk = _rows_to_frame(rows if isinstance(rows, list) else [])
+            _log.debug(
+                "%s: request %d of %d (%s), %d rows",
+                name,
+                number,
+                len(spans),
+                span,
+                len(chunk),
+            )
+            frames.append(chunk)
         frames = [f for f in frames if not f.empty]
         if not frames:
-            return pd.DataFrame(columns=["date", *wanted])
-        frame = _tidy(pd.concat(frames, ignore_index=True))
-        return drop_aggregates(frame) if countries_only else frame
+            frame = pd.DataFrame(columns=["date", *wanted])
+        else:
+            frame = _tidy(pd.concat(frames, ignore_index=True))
+            if countries_only:
+                frame = drop_aggregates(frame)
+        _log.info(
+            "Fetched %d rows from %s in %d request(s)", len(frame), name, len(spans)
+        )
+        return frame
 
     # ------------------------------------------------------------------ #
     # Writers
@@ -751,7 +832,9 @@ class CensusTrade:
             Path: The path written.
         """
         out = Path(path)
-        self.get_data(endpoint, **kwargs).to_csv(out, index=False)
+        frame = self.get_data(endpoint, **kwargs)
+        frame.to_csv(out, index=False)
+        _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 
     def to_excel(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
@@ -767,7 +850,9 @@ class CensusTrade:
             Path: The path written.
         """
         out = Path(path)
-        self.get_data(endpoint, **kwargs).to_excel(out, index=False)
+        frame = self.get_data(endpoint, **kwargs)
+        frame.to_excel(out, index=False)
+        _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 
     def to_parquet(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
@@ -783,7 +868,9 @@ class CensusTrade:
             Path: The path written.
         """
         out = Path(path)
-        self.get_data(endpoint, **kwargs).to_parquet(out, index=False)
+        frame = self.get_data(endpoint, **kwargs)
+        frame.to_parquet(out, index=False)
+        _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 
     def to_json(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
@@ -799,10 +886,104 @@ class CensusTrade:
             Path: The path written.
         """
         out = Path(path)
-        self.get_data(endpoint, **kwargs).to_json(
-            out, orient="records", date_format="iso", indent=2
-        )
+        frame = self.get_data(endpoint, **kwargs)
+        frame.to_json(out, orient="records", date_format="iso", indent=2)
+        _log.info("Wrote %d rows to %s", len(frame), out)
         return out
+
+
+class _PlainFormatter(logging.Formatter):
+    """
+    A file formatter that always renders tracebacks without color.
+
+    ``logging`` caches a record's formatted traceback in ``exc_text`` for the
+    next handler. The colored console formatter (on Python 3.13+) renders it
+    with ANSI color codes, which would then leak into the log file; this
+    formatter ignores the cache and formats the traceback itself.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        """
+        Format a record, re-rendering any traceback as plain text.
+
+        Args:
+            record (logging.LogRecord): The record to format.
+
+        Returns:
+            str: The formatted line(s).
+        """
+        cached, record.exc_text = record.exc_text, None
+        try:
+            return super().format(record)
+        finally:
+            record.exc_text = cached
+
+
+def _configure_logging(level: str = "WARNING", log_file: str | None = None) -> None:
+    """
+    Attach the CLI's console (and optional file) handlers to the package logger.
+
+    Only the command line calls this; the library itself never configures
+    logging. The console handler writes colored records to stderr, so stdout
+    keeps only the command's output and can still be piped. The file handler,
+    when requested, appends every record down to DEBUG with full timestamps,
+    whatever the console level. Calling it again replaces the handlers it added
+    earlier rather than stacking duplicates.
+
+    Args:
+        level (str): Console threshold, one of ``DEBUG``, ``INFO``, ``WARNING``
+            or ``ERROR`` (case-insensitive).
+        log_file (str | None): Path of a log file to append to, or ``None`` for
+            console logging only.
+
+    Raises:
+        ValueError: If ``level`` is not one of the accepted names.
+    """
+    # Imported lazily, like fire: only the CLI needs colored output.
+    import colorlog
+
+    name = level.upper()
+    if name not in _LOG_LEVELS:
+        msg = f"log_level must be one of {', '.join(_LOG_LEVELS)}, got {level!r}."
+        raise ValueError(msg)
+    console_level = getattr(logging, name)
+
+    # Drop the handlers a previous call installed, keep anything else.
+    for handler in list(_log.handlers):
+        if getattr(handler, _CLI_HANDLER_FLAG, False):
+            _log.removeHandler(handler)
+            handler.close()
+
+    console = colorlog.StreamHandler(sys.stderr)
+    console.setLevel(console_level)
+    console.setFormatter(
+        colorlog.ColoredFormatter(
+            "%(log_color)s%(asctime)s - %(levelname)s%(reset)s %(message)s",
+            datefmt="%H:%M:%S",
+            log_colors={
+                "DEBUG": "cyan",
+                "INFO": "green",
+                "WARNING": "yellow",
+                "ERROR": "red",
+                "CRITICAL": "red,bg_white",
+            },
+        )
+    )
+    handlers: list[logging.Handler] = [console]
+
+    if log_file:
+        file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(
+            _PlainFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+        handlers.append(file_handler)
+
+    for handler in handlers:
+        setattr(handler, _CLI_HANDLER_FLAG, True)
+        _log.addHandler(handler)
+    # The logger must pass the most verbose level any handler wants.
+    _log.setLevel(logging.DEBUG if log_file else console_level)
 
 
 class _Cli:
@@ -812,10 +993,25 @@ class _Cli:
     python-fire turns each method into a subcommand and each parameter into a
     flag. Methods return display-ready text, because Fire would otherwise print a
     returned DataFrame's attributes instead of its rows.
+
+    The constructor's parameters become global flags, accepted with any
+    command: ``--log-level`` and ``--log-file``.
     """
 
-    def __init__(self) -> None:
-        """Create the default client; tests replace ``_ct`` with a mocked one."""
+    def __init__(self, log_level: str = "WARNING", log_file: str | None = None) -> None:
+        """
+        Set up CLI logging and the default client.
+
+        Tests replace ``_ct`` with a mocked client.
+
+        Args:
+            log_level (str): Console log threshold: ``DEBUG``, ``INFO``,
+                ``WARNING`` (default, quiet) or ``ERROR``. Log lines go to
+                stderr, so command output on stdout stays clean.
+            log_file (str | None): Append a full DEBUG log with timestamps to
+                this file. A bare filename is written into ``outputs/``.
+        """
+        _configure_logging(log_level, self._resolve_out(log_file) if log_file else None)
         self._ct = CensusTrade()
 
     def endpoints(self) -> str:
@@ -1020,6 +1216,9 @@ def main() -> None:
     try:
         fire.Fire(_Cli, name="census-trade")
     except (ValueError, RuntimeError, KeyError) as exc:
+        # The traceback still goes to the log (shown with --log-level DEBUG and
+        # always written to --log-file).
+        _log.debug("Command failed", exc_info=True)
         print(f"Error: {exc}", file=sys.stderr)  # ruff: ignore[print] - CLI error output
         raise SystemExit(1) from exc
 

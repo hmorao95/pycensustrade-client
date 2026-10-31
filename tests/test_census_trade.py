@@ -9,15 +9,21 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import colorlog
 import fire
 import pandas as pd
 import pytest
 import requests
 
 from census_trade import CensusTrade, add_freight_metrics, core, drop_aggregates
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _KEY = "SECRET-TEST-KEY-123"
 
@@ -489,6 +495,214 @@ def test_main_reports_errors(
         core.main()
     assert info.value.code == 1
     assert "CENSUS_API_KEY" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# Logging
+# --------------------------------------------------------------------------- #
+@pytest.fixture(autouse=True)
+def _reset_package_logger() -> Iterator[None]:
+    """Undo any CLI logging setup a test made, so tests stay independent."""
+    yield
+    log = logging.getLogger("census_trade")
+    for handler in list(log.handlers):
+        if getattr(handler, core._CLI_HANDLER_FLAG, False):
+            log.removeHandler(handler)
+            handler.close()
+    log.setLevel(logging.NOTSET)
+
+
+def test_request_logs_without_the_key(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Request, status and per-request lines are logged, and the key never is."""
+    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        ct.get_data("imports/hs", commodity="090111", start="2024-01")
+    assert "GET imports/hs get=CTY_CODE" in caplog.text
+    assert "HTTP 200 for imports/hs" in caplog.text
+    assert "imports/hs: request 1 of 1 (from 2024-01 to 2024-01), 2 rows" in caplog.text
+    assert _KEY not in caplog.text
+    assert "key=" not in caplog.text
+
+
+def test_cache_hit_and_expiry_are_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A response served from the disk cache says so, as does an expired one."""
+    ct, _ = _client(tmp_path, _DATA_ROUTES, cache=True)
+    ct.get_data("imports/hs", start="2024-01")
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        ct.get_data("imports/hs", start="2024-01")
+        ct.cache_ttl_seconds = 0.0
+        ct.get_data("imports/hs", start="2024-01")
+    assert "Cache hit: imports/hs" in caplog.text
+    assert "Cache expired: imports/hs" in caplog.text
+
+
+def test_throttle_sleep_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A throttle wait is reported at DEBUG."""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=1.0)
+    ct._last_request_monotonic = time.monotonic()
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        ct._throttle()
+    assert "Throttling: sleeping" in caplog.text
+
+
+def test_urllib3_logs_are_redacted_by_pattern(caplog: pytest.LogCaptureFixture) -> None:
+    """A key in a logged URL is masked even before any client registered it."""
+    canary = "unregistered-canary-456"
+    log = logging.getLogger("urllib3.connectionpool")
+    with caplog.at_level(logging.DEBUG, logger="urllib3.connectionpool"):
+        log.debug('"GET /data?get=X&key=%s&time=2024 HTTP/1.1" 200', canary)
+    assert canary not in caplog.text
+    assert "key=***&time=2024" in caplog.text
+
+
+def test_urllib3_retry_logs_are_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    """urllib3's retry logger, which prints the full URL, is masked too."""
+    canary = "retry-canary-321"
+    log = logging.getLogger("urllib3.util.retry")
+    with caplog.at_level(logging.DEBUG, logger="urllib3.util.retry"):
+        log.debug(
+            "Incremented Retry for (url='/data?get=X&key=%s'): Retry(total=2)", canary
+        )
+    assert canary not in caplog.text
+    assert "key=***" in caplog.text
+
+
+def test_redaction_masks_registered_key_outside_urls(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A key registered at construction is masked even outside a query string."""
+    canary = "plain-text-canary-789"
+    CensusTrade(api_key=canary, cache_dir="")
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        logging.getLogger("census_trade").debug("oops, key was %s", canary)
+    assert canary not in caplog.text
+    assert "oops, key was ***" in caplog.text
+
+
+def test_short_keys_are_not_registered() -> None:
+    """A tiny key is not masked as plain text, which would mangle other words."""
+    CensusTrade(api_key="k", cache_dir="")
+    assert "k" not in core._REDACT_FILTER.secrets
+
+
+def test_get_data_and_writer_log_summaries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """get_data reports rows and requests at INFO; a writer reports its file."""
+    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    out = tmp_path / "coffee.csv"
+    with caplog.at_level(logging.INFO, logger="census_trade"):
+        ct.to_csv(out, "imports/hs", start="2023-12", end="2024-01")
+    assert "Fetched 5 rows from imports/hs in 2 request(s)" in caplog.text
+    assert f"Wrote 5 rows to {out}" in caplog.text
+
+
+def test_configure_logging_rejects_unknown_level() -> None:
+    """A misspelled level is a clear error, not a silent default."""
+    with pytest.raises(ValueError, match="log_level must be one of"):
+        core._configure_logging("loud")
+
+
+def test_configure_logging_does_not_stack_handlers() -> None:
+    """Reconfiguring replaces the CLI handlers instead of adding more."""
+    core._configure_logging("INFO")
+    core._configure_logging("DEBUG")
+    log = logging.getLogger("census_trade")
+    ours = [h for h in log.handlers if getattr(h, core._CLI_HANDLER_FLAG, False)]
+    assert len(ours) == 1
+    assert log.level == logging.DEBUG
+
+
+def test_configure_logging_console_goes_to_stderr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Console log lines go to stderr so stdout stays pipeable."""
+    core._configure_logging("INFO")
+    logging.getLogger("census_trade").info("hello from the log")
+    captured = capsys.readouterr()
+    assert "hello from the log" in captured.err
+    assert "hello from the log" not in captured.out
+
+
+def test_configure_logging_file_gets_debug(tmp_path: Path) -> None:
+    """The log file records DEBUG lines even when the console is quieter."""
+    log_file = tmp_path / "run.log"
+    core._configure_logging("WARNING", str(log_file))
+    logging.getLogger("census_trade").debug("detail for the file")
+    text = log_file.read_text(encoding="utf-8")
+    assert "census_trade - DEBUG - detail for the file" in text
+
+
+def _fail() -> None:
+    """Raise an error, so a test can log a real traceback."""
+    msg = "boom"
+    raise RuntimeError(msg)
+
+
+def test_log_file_tracebacks_have_no_color(tmp_path: Path) -> None:
+    """A traceback in the log file is plain text, even when the console colors it."""
+    log_file = tmp_path / "run.log"
+    core._configure_logging("DEBUG", str(log_file))
+    log = logging.getLogger("census_trade")
+    for handler in log.handlers:
+        if isinstance(handler.formatter, colorlog.ColoredFormatter):
+            handler.formatter.force_color = True
+    try:
+        _fail()
+    except RuntimeError as exc:
+        log.debug("it failed", exc_info=exc)
+    text = log_file.read_text(encoding="utf-8")
+    assert "RuntimeError: boom" in text
+    assert "\x1b[" not in text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["--log-level", "info", "endpoints"],
+        ["endpoints", "--log-level", "info"],
+    ],
+)
+def test_cli_log_level_flag(
+    command: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--log-level works before or after the subcommand."""
+    # The real constructor builds a default client; keep its cache out of ~.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    out = fire.Fire(core._Cli, command=command)
+    assert "imports/hs" in out
+    assert logging.getLogger("census_trade").level == logging.INFO
+    # Log lines (none at INFO for endpoints) never land on stdout.
+    assert "INFO" not in capsys.readouterr().out
+
+
+def test_main_writes_traceback_to_log_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On an expected error the log file keeps the full traceback."""
+    log_file = tmp_path / "census.log"
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["census-trade", "--log-file", str(log_file), "get-data", "imports/hs"],
+    )
+    with pytest.raises(SystemExit):
+        core.main()
+    text = log_file.read_text(encoding="utf-8")
+    assert "Command failed" in text
+    assert "Traceback" in text
 
 
 def test_version_matches_citation() -> None:
