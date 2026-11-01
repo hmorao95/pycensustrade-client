@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-01
+
 ### Added
 
 - Documentation site under `docs/` (Sphinx with the PyData theme and MyST
@@ -118,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   logged, written to disk or used in a cache filename, and it is removed from
   every error message, since the Census API carries it in the request URL.
 
-[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hmorao95/census-trade-api/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/hmorao95/census-trade-api/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hmorao95/census-trade-api/releases/tag/v0.1.0
