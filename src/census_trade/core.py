@@ -67,28 +67,53 @@ Command line:
 from __future__ import annotations
 
 import asyncio  # Runs the async client's yearly requests concurrently.
-import enum  # Builds the DEFAULT_CACHE_DIR sentinel type.
-import hashlib  # Derives the on-disk cache filename from the request signature.
-import json  # Serialises the cache key and reads/writes cached JSON payloads.
-import logging  # Reports requests, cache hits and progress; redacts the key.
 import os  # Reads the CENSUS_API_KEY environment variable as a key fallback.
 import random  # Jitters the retry backoff so clients do not retry in lockstep.
-import re  # Validates YYYY-MM months; masks the key parameter in logged URLs.
-import sys  # Writes clean CLI error messages to stderr.
-import time  # Freshness checks for cached files and the request throttle.
+import re  # Validates YYYY-MM months.
+import sys  # Reads the CLI's command-line arguments.
+import time  # The request throttle and the per-request timing log line.
 from pathlib import Path  # Cross-platform filesystem paths for the cache/outputs.
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, overload
 
 import httpx  # Async HTTP client backing :class:`AsyncCensusTrade`.
 import pandas as pd  # The core tabular data type used throughout the module.
 import requests  # HTTP client for calling the Census API.
+from wrapkit.cache import (  # Shared disk cache and its default sentinel.
+    DEFAULT_CACHE_DIR,
+    DefaultCacheDir,
+    DiskCache,
+    cache_path,
+    resolve_cache_dir,
+)
+from wrapkit.cli import (  # Shared python-fire helpers.
+    bind_bool_flags,
+    resolve_out,
+    run,
+    set_parse_fns,
+)
+from wrapkit.frames import as_polars  # Lazy polars conversion.
+from wrapkit.io import write_frame  # Shared CSV/Parquet/JSON writer.
+from wrapkit.log import (  # Shared logging and key redaction.
+    LOG_LEVELS,
+    PlainFormatter,
+    RedactFilter,
+    configure_logging,
+    loggable,
+    package_logger,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Mapping, Sequence
 
     import polars as pl
 
-__all__ = ["AsyncCensusTrade", "CensusTrade", "add_freight_metrics", "drop_aggregates"]
+__all__ = [
+    "DEFAULT_CACHE_DIR",
+    "AsyncCensusTrade",
+    "CensusTrade",
+    "add_freight_metrics",
+    "drop_aggregates",
+]
 
 # A decoded response: rows (header first) for data queries, a dict for metadata.
 _Payload = list[list[str]] | dict[str, Any]
@@ -195,74 +220,30 @@ _ASYNC_RETRY_ERRORS = (
 )
 
 
-# The package logger. As a library it only emits records; the NullHandler keeps
-# them silent until an application (or the CLI, see ``_configure_logging``)
-# attaches a handler, e.g. ``logging.getLogger("census_trade").setLevel("DEBUG")``.
-_log = logging.getLogger("census_trade")
-_log.addHandler(logging.NullHandler())
+# The package logger. As a library it only emits records; nothing is printed
+# until an application (or the CLI, see ``_configure_logging``) attaches a
+# handler, e.g. ``logging.getLogger("census_trade").setLevel("DEBUG")``.
+_log = package_logger("census_trade")
 
 # Levels accepted by the CLI's ``--log-level`` flag.
-_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+_LOG_LEVELS = LOG_LEVELS
 
 # Marks the handlers the CLI installs, so reconfiguring replaces them instead of
 # stacking duplicates.
 _CLI_HANDLER_FLAG = "_census_trade_cli_handler"
 
-# Matches the key's query parameter in a logged URL; group 1 keeps the name. The
-# word boundary keeps it from matching inside longer names such as ``api_key``.
-_KEY_PARAM = re.compile(r"(\bkey=)[^&\s\"']+")
+# The Census API carries the key in the URL, and both HTTP clients log full URLs
+# (urllib3 at DEBUG, also when it retries; httpx at INFO). One filter for the
+# process masks any ``key=<value>`` query parameter (at a word boundary, so not
+# inside ``api_key``) and every key a client uses (see ``_register_secret``) on
+# those loggers and on the package logger. Records are never dropped.
+_REDACT_FILTER = RedactFilter(["key"]).install("census_trade")
 
-# Keys shorter than this are not registered for plain-text masking: replacing a
-# tiny string everywhere would mangle unrelated text. Real Census keys are 40
-# characters, and the pattern above still masks short keys inside URLs.
-_MIN_SECRET_LENGTH = 8
+# The type of :data:`DEFAULT_CACHE_DIR`, under its earlier private name.
+_DefaultCacheDir = DefaultCacheDir
 
-
-class _RedactKeyFilter(logging.Filter):
-    """
-    Remove registered API keys from log records.
-
-    At DEBUG level ``urllib3`` logs every request line, and the Census API
-    carries the key in the URL. This filter sits on the
-    ``urllib3.connectionpool`` and ``urllib3.util.retry`` loggers (the latter
-    logs the URL when a request is retried) and on the package logger, as a safety
-    net) and rewrites any record that contains a key, replacing it with ``***``:
-    any ``key=<value>`` query parameter is masked by pattern, and every
-    registered key is masked wherever it appears. Records are never dropped, so
-    applications keep their urllib3 debug output, minus the secret.
-    """
-
-    def __init__(self) -> None:
-        """Start with no registered keys."""
-        super().__init__()
-        self.secrets: set[str] = set()
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        """
-        Redact registered keys from a record's message.
-
-        Args:
-            record (logging.LogRecord): The record about to be emitted.
-
-        Returns:
-            bool: Always ``True``: the record is kept, only its text changes.
-        """
-        message = record.getMessage()
-        cleaned = _KEY_PARAM.sub(r"\1***", message)
-        for secret in self.secrets:
-            cleaned = cleaned.replace(secret, "***")
-        if cleaned != message:
-            # Freeze the cleaned text so later formatting cannot re-insert it.
-            record.msg, record.args = cleaned, ()
-        return True
-
-
-# One filter instance for the process; every key a client uses is registered on
-# it (see ``_register_secret``).
-_REDACT_FILTER = _RedactKeyFilter()
-# httpx logs every request URL (key included) at INFO, so its logger is covered too.
-for _name in ("urllib3.connectionpool", "urllib3.util.retry", "httpx", "census_trade"):
-    logging.getLogger(_name).addFilter(_REDACT_FILTER)
+# The CLI's file-log formatter, under its earlier private name.
+_PlainFormatter = PlainFormatter
 
 
 def _register_secret(api_key: str | None) -> None:
@@ -271,10 +252,10 @@ def _register_secret(api_key: str | None) -> None:
 
     Args:
         api_key (str | None): The key to scrub from logs; ``None`` or a key
-            shorter than ``_MIN_SECRET_LENGTH`` is ignored.
+            shorter than eight characters is ignored (the URL pattern still
+            masks it).
     """
-    if api_key and len(api_key) >= _MIN_SECRET_LENGTH:
-        _REDACT_FILTER.secrets.add(api_key)
+    _REDACT_FILTER.register(api_key)
 
 
 def _loggable(params: Sequence[tuple[str, str]]) -> str:
@@ -288,7 +269,7 @@ def _loggable(params: Sequence[tuple[str, str]]) -> str:
     Returns:
         str: ``name=value`` pairs joined by ``&``, with ``key`` left out.
     """
-    return "&".join(f"{k}={v}" for k, v in params if k != "key")
+    return loggable(params, ["key"])
 
 
 def _redact(text: str, secret: str | None) -> str:
@@ -309,38 +290,7 @@ def _redact(text: str, secret: str | None) -> str:
     return text.replace(secret, "***") if secret else text
 
 
-class _DefaultCacheDir(enum.Enum):
-    """
-    Type of :data:`DEFAULT_CACHE_DIR`, the "use the default cache" marker.
-
-    A one-member enum rather than a ready-made path, so that the default
-    directory (``~/.cache/census_trade``) is resolved when a client is constructed, not
-    when the module is imported: a changed home directory (or a test patching
-    :meth:`pathlib.Path.home`) is honoured. Being an enum member, it is a
-    distinct value that type checkers can narrow on, and it can never be
-    confused with ``None``, which means "no on-disk cache".
-    """
-
-    DEFAULT_CACHE_DIR = "DEFAULT_CACHE_DIR"
-
-    def __repr__(self) -> str:
-        """
-        Return the public name, so signatures read ``cache_dir=DEFAULT_CACHE_DIR``.
-
-        Returns:
-            str: The literal ``"DEFAULT_CACHE_DIR"``.
-        """
-        return "DEFAULT_CACHE_DIR"
-
-
-#: Default value of every ``cache_dir`` argument: cache responses in
-#: ``~/.cache/census_trade`` (the home directory is looked up when the client is
-#: built). Pass ``cache_dir=None`` (or ``""``) instead to disable the on-disk
-#: cache, or any path to use that directory.
-DEFAULT_CACHE_DIR = _DefaultCacheDir.DEFAULT_CACHE_DIR
-
-
-def _resolve_cache_dir(cache_dir: str | Path | _DefaultCacheDir | None) -> Path | None:
+def _resolve_cache_dir(cache_dir: str | Path | DefaultCacheDir | None) -> Path | None:
     """
     Turn a ``cache_dir`` argument into the cache directory to use, if any.
 
@@ -350,15 +300,13 @@ def _resolve_cache_dir(cache_dir: str | Path | _DefaultCacheDir | None) -> Path 
     created here; the clients create the directory themselves.
 
     Args:
-        cache_dir (str | Path | _DefaultCacheDir | None): The value passed to a
+        cache_dir (str | Path | DefaultCacheDir | None): The value passed to a
             client constructor.
 
     Returns:
         Path | None: The cache directory, or ``None`` when caching is off.
     """
-    if isinstance(cache_dir, _DefaultCacheDir):
-        return Path.home() / ".cache" / "census_trade"
-    return Path(cache_dir) if cache_dir else None
+    return resolve_cache_dir(cache_dir, "census_trade")
 
 
 def _cache_path(
@@ -380,12 +328,26 @@ def _cache_path(
     Returns:
         Path | None: The cache file path, or ``None`` if caching is disabled.
     """
-    if not cache_dir:
-        return None
-    signature = sorted((k, v) for k, v in params if k != "key")
-    blob = json.dumps([endpoint, signature], separators=(",", ":"))
-    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
-    return cache_dir / f"{digest}.json"
+    return cache_path(cache_dir, endpoint, params, hidden=["key"])
+
+
+def _disk_cache(cache_dir: Path | None, ttl_seconds: float) -> DiskCache:
+    """
+    Return the response cache for a client's current settings.
+
+    Built per request from the client's ``cache_dir`` and
+    ``cache_ttl_seconds``, so changing either attribute takes effect at once.
+    Its file names are those of :func:`_cache_path` (the key left out), and it
+    logs ``Cache hit`` / ``Cache expired`` lines at DEBUG.
+
+    Args:
+        cache_dir (Path | None): Cache directory, or ``None`` if caching is off.
+        ttl_seconds (float): Freshness window in seconds.
+
+    Returns:
+        DiskCache: The cache (never hits when ``cache_dir`` is ``None``).
+    """
+    return DiskCache(cache_dir, ttl_seconds, hidden=["key"], logger=_log)
 
 
 def _month(value: str | int, *, end: bool = False) -> pd.Period:
@@ -663,31 +625,6 @@ async def _asleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
-def _read_cache(
-    cache_file: Path | None, ttl_seconds: float, path: str
-) -> _Payload | None:
-    """
-    Return a fresh cached payload, or ``None`` on a miss or an expired file.
-
-    Args:
-        cache_file (Path | None): The cache file, or ``None`` if caching is off.
-        ttl_seconds (float): How long a cached payload stays fresh.
-        path (str): The request path, for the log line.
-
-    Returns:
-        _Payload | None: The cached payload, or ``None``.
-    """
-    if not cache_file or not cache_file.exists():
-        return None
-    age = time.time() - cache_file.stat().st_mtime
-    if age < ttl_seconds:
-        _log.debug("Cache hit: %s (age %.0fs)", path, age)
-        cached: _Payload = json.loads(cache_file.read_text("utf-8"))
-        return cached
-    _log.debug("Cache expired: %s (age %.0fs)", path, age)
-    return None
-
-
 def _decode(
     status: int, text: str, decode_json: Callable[[], Any], api_key: str | None
 ) -> _Payload:
@@ -734,23 +671,16 @@ def _as_polars(frame: pd.DataFrame) -> pl.DataFrame:
     """
     Convert a result to a polars DataFrame (``as_polars=True``).
 
-    polars is an optional extra, imported only here.
+    polars is an optional extra, imported only when asked for; without it, the
+    ``ImportError`` names the ``polars`` extra to install.
 
     Args:
         frame (pd.DataFrame): The pandas result.
 
     Returns:
         pl.DataFrame: The same rows and columns in polars.
-
-    Raises:
-        ImportError: If polars is not installed.
     """
-    try:
-        import polars as pl  # Imported lazily: polars is an optional extra.
-    except ImportError as exc:
-        msg = f'polars is not installed; install it with pip install "{_DIST_NAME}[polars]"'
-        raise ImportError(msg) from exc
-    return pl.from_pandas(frame)
+    return as_polars(frame, _DIST_NAME)
 
 
 # --------------------------------------------------------------------------- #
@@ -1201,7 +1131,7 @@ class _CensusBase:
     Args:
         api_key (str | None): Census API key, or ``None`` to read
             ``CENSUS_API_KEY``.
-        cache_dir (str | Path | _DefaultCacheDir | None): Directory used to
+        cache_dir (str | Path | DefaultCacheDir | None): Directory used to
             cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
             means ``~/.cache/census_trade`` (resolved when the client is built).
             ``None`` (or ``""``) disables the on-disk cache.
@@ -1215,7 +1145,7 @@ class _CensusBase:
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | _DefaultCacheDir | None = DEFAULT_CACHE_DIR,
+        cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
@@ -1226,7 +1156,7 @@ class _CensusBase:
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | _DefaultCacheDir | None): Cache directory;
+            cache_dir (str | Path | DefaultCacheDir | None): Cache directory;
                 :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
                 (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
@@ -1486,7 +1416,7 @@ class CensusTrade(_CensusBase):
             ``CENSUS_API_KEY`` environment variable is used; if neither is set,
             data queries raise :class:`ValueError`. Register for a free key at
             https://api.census.gov/data/key_signup.html.
-        cache_dir (str | Path | _DefaultCacheDir | None): Directory used to
+        cache_dir (str | Path | DefaultCacheDir | None): Directory used to
             cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
             means ``~/.cache/census_trade`` (resolved when the client is built).
             ``None`` (or ``""``) disables the on-disk cache.
@@ -1512,7 +1442,7 @@ class CensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | _DefaultCacheDir | None = DEFAULT_CACHE_DIR,
+        cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
@@ -1524,7 +1454,7 @@ class CensusTrade(_CensusBase):
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | _DefaultCacheDir | None): Cache directory;
+            cache_dir (str | Path | DefaultCacheDir | None): Cache directory;
                 :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
                 (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
@@ -1639,15 +1569,15 @@ class CensusTrade(_CensusBase):
         Returns:
             _Payload: The decoded payload (a list of rows, or a metadata dict).
         """
-        cache_file = _cache_path(self.cache_dir, path, params)
-        cached = _read_cache(cache_file, self.cache_ttl_seconds, path)
-        if cached is not None:
-            return cached
+        cache = _disk_cache(self.cache_dir, self.cache_ttl_seconds)
+        hit, cached = cache.get(path, params)
+        if hit:
+            cached_payload: _Payload = cached
+            return cached_payload
 
         resp = self._get(path, params)
         payload = _decode(resp.status_code, resp.text, resp.json, self.api_key)
-        if cache_file:
-            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        cache.put(path, params, payload)
         return payload
 
     # ------------------------------------------------------------------ #
@@ -1827,9 +1757,8 @@ class CensusTrade(_CensusBase):
         Returns:
             Path: The path written.
         """
-        out = Path(path)
         frame = self._get_frame(endpoint, **kwargs)
-        frame.to_csv(out, index=False)
+        out = write_frame(frame, path, "csv")
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 
@@ -1863,9 +1792,8 @@ class CensusTrade(_CensusBase):
         Returns:
             Path: The path written.
         """
-        out = Path(path)
         frame = self._get_frame(endpoint, **kwargs)
-        frame.to_parquet(out, index=False)
+        out = write_frame(frame, path, "parquet")
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 
@@ -1881,9 +1809,8 @@ class CensusTrade(_CensusBase):
         Returns:
             Path: The path written.
         """
-        out = Path(path)
         frame = self._get_frame(endpoint, **kwargs)
-        frame.to_json(out, orient="records", date_format="iso", indent=2)
+        out = write_frame(frame, path, "json")
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 
@@ -2001,7 +1928,7 @@ class AsyncCensusTrade(_CensusBase):
     Args:
         api_key (str | None): Census API key, or ``None`` to read
             ``CENSUS_API_KEY``.
-        cache_dir (str | Path | _DefaultCacheDir | None): Directory used to
+        cache_dir (str | Path | DefaultCacheDir | None): Directory used to
             cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
             means ``~/.cache/census_trade`` (resolved when the client is built).
             ``None`` (or ``""``) disables the on-disk cache.
@@ -2020,7 +1947,7 @@ class AsyncCensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | _DefaultCacheDir | None = DEFAULT_CACHE_DIR,
+        cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = 5.0,
@@ -2033,7 +1960,7 @@ class AsyncCensusTrade(_CensusBase):
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | _DefaultCacheDir | None): Cache directory;
+            cache_dir (str | Path | DefaultCacheDir | None): Cache directory;
                 :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
                 (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
@@ -2189,15 +2116,15 @@ class AsyncCensusTrade(_CensusBase):
         Returns:
             _Payload: The decoded payload (a list of rows, or a metadata dict).
         """
-        cache_file = _cache_path(self.cache_dir, path, params)
-        cached = _read_cache(cache_file, self.cache_ttl_seconds, path)
-        if cached is not None:
-            return cached
+        cache = _disk_cache(self.cache_dir, self.cache_ttl_seconds)
+        hit, cached = cache.get(path, params)
+        if hit:
+            cached_payload: _Payload = cached
+            return cached_payload
 
         resp = await self._get(path, params)
         payload = _decode(resp.status_code, resp.text, resp.json, self.api_key)
-        if cache_file:
-            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        cache.put(path, params, payload)
         return payload
 
     # ------------------------------------------------------------------ #
@@ -2368,33 +2295,6 @@ class AsyncCensusTrade(_CensusBase):
 CensusTrade.AsyncAPI = AsyncCensusTrade
 
 
-class _PlainFormatter(logging.Formatter):
-    """
-    A file formatter that always renders tracebacks without color.
-
-    ``logging`` caches a record's formatted traceback in ``exc_text`` for the
-    next handler. The colored console formatter (on Python 3.13+) renders it
-    with ANSI color codes, which would then leak into the log file; this
-    formatter ignores the cache and formats the traceback itself.
-    """
-
-    def format(self, record: logging.LogRecord) -> str:
-        """
-        Format a record, re-rendering any traceback as plain text.
-
-        Args:
-            record (logging.LogRecord): The record to format.
-
-        Returns:
-            str: The formatted line(s).
-        """
-        cached, record.exc_text = record.exc_text, None
-        try:
-            return super().format(record)
-        finally:
-            record.exc_text = cached
-
-
 def _configure_logging(level: str = "WARNING", log_file: str | None = None) -> None:
     """
     Attach the CLI's console (and optional file) handlers to the package logger.
@@ -2408,58 +2308,12 @@ def _configure_logging(level: str = "WARNING", log_file: str | None = None) -> N
 
     Args:
         level (str): Console threshold, one of ``DEBUG``, ``INFO``, ``WARNING``
-            or ``ERROR`` (case-insensitive).
+            or ``ERROR`` (case-insensitive); anything else raises
+            ``ValueError``.
         log_file (str | None): Path of a log file to append to, or ``None`` for
             console logging only.
-
-    Raises:
-        ValueError: If ``level`` is not one of the accepted names.
     """
-    # Imported lazily, like fire: only the CLI needs colored output.
-    import colorlog
-
-    name = level.upper()
-    if name not in _LOG_LEVELS:
-        msg = f"log_level must be one of {', '.join(_LOG_LEVELS)}, got {level!r}."
-        raise ValueError(msg)
-    console_level = getattr(logging, name)
-
-    # Drop the handlers a previous call installed, keep anything else.
-    for handler in list(_log.handlers):
-        if getattr(handler, _CLI_HANDLER_FLAG, False):
-            _log.removeHandler(handler)
-            handler.close()
-
-    console = colorlog.StreamHandler(sys.stderr)
-    console.setLevel(console_level)
-    console.setFormatter(
-        colorlog.ColoredFormatter(
-            "%(log_color)s%(asctime)s - %(levelname)s%(reset)s %(message)s",
-            datefmt="%H:%M:%S",
-            log_colors={
-                "DEBUG": "cyan",
-                "INFO": "green",
-                "WARNING": "yellow",
-                "ERROR": "red",
-                "CRITICAL": "red,bg_white",
-            },
-        )
-    )
-    handlers: list[logging.Handler] = [console]
-
-    if log_file:
-        file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
-        file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(
-            _PlainFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-        )
-        handlers.append(file_handler)
-
-    for handler in handlers:
-        setattr(handler, _CLI_HANDLER_FLAG, True)
-        _log.addHandler(handler)
-    # The logger must pass the most verbose level any handler wants.
-    _log.setLevel(logging.DEBUG if log_file else console_level)
+    configure_logging(_log, level, log_file, flag=_CLI_HANDLER_FLAG)
 
 
 class _Cli:
@@ -2529,12 +2383,7 @@ class _Cli:
         Returns:
             str: ``outputs/<name>`` for a bare filename, else the path unchanged.
         """
-        candidate = Path(path)
-        if candidate.parent == Path():
-            outputs = Path("outputs")
-            outputs.mkdir(exist_ok=True)
-            return str(outputs / candidate.name)
-        return path
+        return resolve_out(path)
 
     def get_data(
         self,
@@ -2782,17 +2631,14 @@ def _keep_codes_as_text() -> None:
     Fire stores the setting on the method itself, so calling this again is
     harmless. :func:`main` calls it; tests that drive Fire directly call it too.
     """
-    import inspect  # Finds the commands that take a code parameter.
+    set_parse_fns(_Cli, dict.fromkeys(_CODE_PARAMS, _code_text))
 
-    import fire  # Imported lazily so the library does not load Fire.
 
-    for name in dir(_Cli):
-        command = getattr(_Cli, name)
-        if name.startswith("_") or not inspect.isfunction(command):
-            continue
-        params = inspect.signature(command).parameters
-        if codes := [code for code in _CODE_PARAMS if code in params]:
-            fire.decorators.SetParseFns(**dict.fromkeys(codes, _code_text))(command)
+#: Boolean CLI flags that :func:`main` pins to ``True`` when given bare, so that
+#: ``--tidy`` or ``--countries-only`` before a positional argument (or
+#: ``--no-cache`` before the subcommand) does not swallow the next word as its
+#: value. ``--tidy=False`` and ``--notidy`` still switch a flag off.
+_BOOL_FLAGS = ("no_cache", "tidy", "countries_only")
 
 
 def _bind_no_cache_flag(argv: list[str]) -> list[str]:
@@ -2812,12 +2658,7 @@ def _bind_no_cache_flag(argv: list[str]) -> list[str]:
     Returns:
         list[str]: A new argument list with ``--no-cache`` bound explicitly.
     """
-    out: list[str] = []
-    for i, arg in enumerate(argv):
-        if arg == "--":
-            return out + argv[i:]
-        out.append("--no_cache=True" if arg in {"--no-cache", "--no_cache"} else arg)
-    return out
+    return bind_bool_flags(argv, ["no_cache"])
 
 
 def main() -> None:
@@ -2830,21 +2671,22 @@ def main() -> None:
         census-trade variables imports/hs
         census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6
 
-    Raises:
-        SystemExit: With code 1 after printing a concise message for an expected
-            error (missing key, unknown endpoint, API failure).
+    An expected error (missing key, unknown endpoint, API failure) prints a
+    concise ``Error: ...`` message on stderr and exits with code 1 (a
+    :class:`SystemExit`).
     """
-    import fire  # Imported lazily so the library does not load Fire.
-
     _keep_codes_as_text()
-    try:
-        fire.Fire(_Cli, name="census-trade", command=_bind_no_cache_flag(sys.argv[1:]))
-    except (ValueError, RuntimeError, KeyError) as exc:
-        # The traceback still goes to the log (shown with --log-level DEBUG and
-        # always written to --log-file).
-        _log.debug("Command failed", exc_info=True)
-        print(f"Error: {exc}", file=sys.stderr)  # ruff: ignore[print] - CLI error output
-        raise SystemExit(1) from exc
+    # Fire is imported lazily inside run(). The traceback of an expected error
+    # still goes to the log (shown with --log-level DEBUG and always written to
+    # --log-file). Bare boolean flags are pinned so they work in any position.
+    run(
+        _Cli,
+        name="census-trade",
+        logger=_log,
+        expected=(ValueError, RuntimeError, KeyError),
+        argv=sys.argv[1:],
+        bool_flags=_BOOL_FLAGS,
+    )
 
 
 if __name__ == "__main__":

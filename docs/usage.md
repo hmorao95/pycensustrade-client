@@ -224,7 +224,8 @@ uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 0901
 ```
 
 A bare filename is written under `outputs/`. Add `--no-cache` (before or after
-the command) to skip the on-disk response cache.
+the command) to skip the on-disk response cache. `--no-cache`, `--tidy` and
+`--countries-only` work anywhere on the line.
 
 Codes keep their leading zeros and are passed on exactly as typed:
 `--commodity 00000` (the end-use code for green coffee) stays `00000` and

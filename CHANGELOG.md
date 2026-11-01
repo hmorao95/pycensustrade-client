@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- The shared plumbing now comes from
+  [`wrapkit`](https://github.com/hmorao95/wrapkit) v0.2.0, a new runtime
+  dependency installed from GitHub by tag: the package logger and key
+  redaction filter, CLI logging (`--log-level`, `--log-file`), the `main()`
+  runner, the `DEFAULT_CACHE_DIR` sentinel, cache file names and the disk
+  cache, polars conversion, the CSV/Parquet/JSON writers, the `outputs/`
+  routing and the Fire helpers (`--no-cache` binding, code parsing). `fire`
+  and `colorlog` arrive through it. The public API, outputs, cache file names
+  and messages are unchanged.
+- `--tidy` and `--countries-only` now work anywhere on the command line, like
+  `--no-cache`: a bare flag no longer takes the next word as its value, so
+  `census-trade get-data --tidy imports/hs` works. Switch a flag off with
+  `--tidy=False` or `--notidy`; `--tidy False` (with a space) no longer does.
 - `pre-commit` is no longer a dev dependency: run the hooks with
   `uvx pre-commit` (for example `uvx pre-commit install`). This drops
   `virtualenv` and `filelock` from `uv.lock`; filelock has no patched release

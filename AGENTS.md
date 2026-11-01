@@ -22,6 +22,17 @@ Layout:
   `.github/workflows/docs.yml` on every push and PR, uploaded as an artifact,
   not deployed. Build output (`docs/_build/`) is gitignored.
 
+Shared plumbing comes from [`wrapkit`](https://github.com/hmorao95/wrapkit),
+pinned by git tag in `pyproject.toml`: the package logger and key redaction
+filter, CLI logging and the `main()` runner, the `DEFAULT_CACHE_DIR` sentinel,
+cache file names and the disk cache, polars conversion, the CSV/Parquet/JSON
+writers and the Fire helpers. Fix shared bugs there, release a tag, then bump
+the pin here. The wrapper keeps its own retry loop and both throttles (the
+tests patch `_jitter`, `_asleep` and the throttle state), `_redact`, the tidy
+reshaping (its `variable` column and sort order), the incremental helpers
+(their own key, NaN and CSV-reading rules), `to_excel` (default sheet name)
+and the code parser `_code_text` (it keeps codes as raw text).
+
 ## Setup
 
 Managed with [uv](https://docs.astral.sh/uv/). One command:
@@ -76,19 +87,22 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
 - **HTTP**: every request goes through the single `CensusTrade._request` choke
   point (`AsyncCensusTrade._request` for the async client), which handles
   caching, throttling, HTTP 204 (no rows) and error responses through the
-  shared `_read_cache` / `_decode` helpers. Tests stub `session.get` (an
+  shared `_disk_cache` / `_decode` helpers. Tests stub `session.get` (an
   `httpx.MockTransport` client for async); never hit the network in tests.
 - **Secrets**: the API key is never logged, written to a file, or included in a
   cache filename (the cache key strips it out). The Census API carries the key in
-  the request URL, so every error message passes through `_redact`. Keep it that
-  way, and test it.
+  the request URL, so every error message passes through `_redact`, and log
+  records pass through `_REDACT_FILTER` (a `wrapkit.log.RedactFilter`: the `key`
+  pattern plus registered keys) on `census_trade`, `urllib3` and `httpx`. Keep it
+  that way, and test it.
 - **Cache directory**: every client's `cache_dir` defaults to the
   `DEFAULT_CACHE_DIR` sentinel, which `_resolve_cache_dir` maps to
   `~/.cache/census_trade` when the client is built (never at import); `None` (or
   any falsy value) disables the disk cache. Internal code that wants no cache
   passes `cache_dir=None` (as the CLI's `--no-cache` does).
 - **Line length**: formatter targets 88; `E501` allows up to 150.
-- **Imports**: fire is imported lazily inside `main()` on purpose.
+- **Imports**: fire is never imported at module level: the wrapkit CLI
+  helpers that `main()` calls (`run`, `set_parse_fns`) import it lazily.
 
 ## Tests
 
