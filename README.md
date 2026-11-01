@@ -110,6 +110,13 @@ ct.to_csv(
 )
 ```
 
+`start` and `end` name periods and both are inclusive. A month (`YYYY-MM`) is
+that month; a year (`YYYY`) or quarter (`YYYY-Qn`) starts at its first month
+and ends at its last, so `start="2023", end="2024"` (or `--start 2023 --end
+2024` on the command line) covers January 2023 through December 2024, and
+`end="2024-Q2"` runs through June 2024. `end` defaults to `start`, so
+`start="2024"` alone is the whole of 2024.
+
 Any other predicate the API accepts can be passed through `predicates`, for
 example `predicates={"DISTRICT": "13"}`.
 

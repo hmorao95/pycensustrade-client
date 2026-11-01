@@ -163,6 +163,42 @@ def test_time_chunks_reject_bad_input() -> None:
         core._time_chunks("May 2024", "2024-06")
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        # A year, quarter or month end covers the whole period.
+        ("2023-11", "2024", ["from 2023-11 to 2023-12", "from 2024-01 to 2024-12"]),
+        ("2024-01", "2024-Q2", ["from 2024-01 to 2024-06"]),
+        ("2024-01", "2024-q1", ["from 2024-01 to 2024-03"]),
+        ("2024-01", "2024-05", ["from 2024-01 to 2024-05"]),
+        # A year or quarter start is the period's first month.
+        ("2024", "2024-03", ["from 2024-01 to 2024-03"]),
+        ("2024-Q3", "2024-12", ["from 2024-07 to 2024-12"]),
+        # python-fire hands a bare year over as an int.
+        (2023, 2023, ["from 2023-01 to 2023-12"]),
+    ],
+)
+def test_time_chunks_bounds_are_whole_periods(
+    start: str | int, end: str | int, expected: list[str]
+) -> None:
+    """Coarse bounds start at the period's first month and end at its last."""
+    assert core._time_chunks(start, end) == expected
+
+
+@pytest.mark.parametrize("value", ["2024-13", "2024-Q5", "24", "2024-03-15", True])
+def test_month_rejects_other_formats(value: str | bool) -> None:
+    """Days, bad months/quarters and booleans are not accepted as bounds."""
+    with pytest.raises(ValueError, match="YYYY-MM"):
+        core._month(value)
+
+
+def test_get_data_year_alone_is_the_whole_year(tmp_path: Path) -> None:
+    """``start="2024"`` without an end requests January through December."""
+    ct, session = _client(tmp_path, _DATA_ROUTES)
+    ct.get_data("imports/hs", start="2024")
+    assert [dict(p)["time"] for _, p in session.calls] == ["from 2024-01 to 2024-12"]
+
+
 def test_rows_to_frame_drops_duplicate_columns() -> None:
     """A variable requested and used as a predicate appears once."""
     frame = core._rows_to_frame(_ROWS_2024)
@@ -446,6 +482,20 @@ def test_cli_listing(tmp_path: Path) -> None:
     )
     assert "VIETNAM" in text
     assert "NORTH AMERICA" not in text
+
+
+def test_cli_bare_year_end_covers_the_whole_year(tmp_path: Path) -> None:
+    """``--end 2024`` (an int after Fire's parsing) runs through 2024-12."""
+    ct, session = _client(tmp_path, _DATA_ROUTES)
+    cli = core._Cli.__new__(core._Cli)
+    cli._ct = ct
+    fire.Fire(
+        cli, command=["get-data", "imports/hs", "--start", "2023", "--end", "2024"]
+    )
+    assert [dict(p)["time"] for _, p in session.calls] == [
+        "from 2023-01 to 2023-12",
+        "from 2024-01 to 2024-12",
+    ]
 
 
 def test_cli_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

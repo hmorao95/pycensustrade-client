@@ -65,6 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `start` and `end` (library and CLI) now accept a year (`YYYY`) or quarter
+  (`YYYY-Qn`) as well as a month, read as whole periods: a start is the
+  period's first month and an end runs through its last month, inclusive.
+  Before, anything but `YYYY-MM` raised, so `--end 2024` failed (Fire turns
+  it into the int 2024); now it covers 2024-01 through 2024-12, and
+  `start="2024"` alone fetches the whole year. `YYYY-MM` bounds are
+  unchanged.
 - CLI: `--commodity` and `--country` reach the API exactly as typed. python-fire
   parsed them as Python literals, so an all-zero code such as the end-use code
   `00000` (green coffee) became `0` and the query returned no rows.

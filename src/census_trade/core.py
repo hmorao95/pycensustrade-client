@@ -388,27 +388,46 @@ def _cache_path(
     return cache_dir / f"{digest}.json"
 
 
-def _month(value: str) -> pd.Period:
+def _month(value: str | int, *, end: bool = False) -> pd.Period:
     """
-    Parse a ``YYYY-MM`` string into a monthly period.
+    Parse a month, quarter or year bound into a monthly period.
+
+    A bound names a period and both ends of a range are inclusive. ``YYYY-MM``
+    is that month. A coarser bound (``YYYY`` or ``YYYY-Qn``) stands for its
+    first month as a start and for its last month as an end, so ``end="2024"``
+    covers the whole of 2024 (through 2024-12) and ``end="2024-Q2"`` runs
+    through 2024-06. An integer year (python-fire turns ``--end 2024`` into one)
+    is read like the string.
 
     Args:
-        value (str): A month such as ``"2024-03"``.
+        value (str | int): A bound such as ``"2024-03"``, ``"2024-Q1"`` or
+            ``"2024"``.
+        end (bool): Whether the bound ends a range (last month of the period)
+            rather than starts one (first month).
 
     Returns:
         pd.Period: The month as a monthly :class:`pandas.Period`.
 
     Raises:
-        ValueError: If the string is not a valid ``YYYY-MM`` month.
+        ValueError: If the value is not ``YYYY-MM``, ``YYYY-Qn`` or ``YYYY``.
     """
-    # pandas parses many free-form strings ("May 2024"); insist on YYYY-MM.
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value):
-        msg = f"Expected a month as YYYY-MM, got {value!r}."
-        raise ValueError(msg)
-    return pd.Period(value, freq="M")
+    # Only plain integers are years; bool is an int subclass but never a year.
+    text = (
+        str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+    )
+    # pandas parses many free-form strings ("May 2024"); insist on our formats.
+    if isinstance(text, str):
+        if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", text):
+            return pd.Period(text, freq="M")
+        if re.fullmatch(r"\d{4}(-Q[1-4])?", text, flags=re.IGNORECASE):
+            # The period's first or last month, depending on which end it bounds.
+            span = pd.Period(text.upper(), freq="Q" if "-" in text else "Y")
+            return span.asfreq("M", how="end" if end else "start")
+    msg = f"Expected a month as YYYY-MM (or YYYY-Qn, YYYY), got {value!r}."
+    raise ValueError(msg)
 
 
-def _time_chunks(start: str, end: str) -> list[str]:
+def _time_chunks(start: str | int, end: str | int) -> list[str]:
     """
     Split a month range into calendar-year ``time`` predicates.
 
@@ -416,8 +435,10 @@ def _time_chunks(start: str, end: str) -> list[str]:
     response small and lets the cache reuse complete years.
 
     Args:
-        start (str): First month, ``YYYY-MM``.
-        end (str): Last month, ``YYYY-MM`` (inclusive).
+        start (str | int): First month, ``YYYY-MM``; a year or quarter starts
+            at its first month (see :func:`_month`).
+        end (str | int): Last month, ``YYYY-MM`` (inclusive); a year or
+            quarter runs through its last month.
 
     Returns:
         list[str]: ``time`` predicate values of the form ``"from A to B"``.
@@ -425,7 +446,7 @@ def _time_chunks(start: str, end: str) -> list[str]:
     Raises:
         ValueError: If ``end`` is before ``start``.
     """
-    first, last = _month(start), _month(end)
+    first, last = _month(start), _month(end, end=True)
     if last < first:
         msg = f"end ({end}) is before start ({start})."
         raise ValueError(msg)
@@ -1753,8 +1774,12 @@ class CensusTrade(_CensusBase):
                 ``"HS6"``.
             country (str | None): A partner country code (``CTY_CODE``), for
                 example ``"5520"`` for Vietnam.
-            start (str): First month, ``YYYY-MM``.
-            end (str | None): Last month, ``YYYY-MM``; defaults to ``start``.
+            start (str): First month, ``YYYY-MM``; a year (``YYYY``) or quarter
+                (``YYYY-Qn``) starts at its first month.
+            end (str | None): Last month, ``YYYY-MM``, inclusive; a year or
+                quarter runs through its last month (``"2024"`` means through
+                2024-12). Defaults to ``start``, so ``start="2024"`` alone is the
+                whole year.
             predicates (Mapping[str, str] | None): Further predicates passed to
                 the API as-is, for example ``{"DISTRICT": "13"}``.
             countries_only (bool): Drop regional groupings and totals
@@ -2532,8 +2557,10 @@ class _Cli:
             commodity (str | None): Classification code, e.g. ``090111``.
             level (str | None): Classification level, e.g. ``HS6``.
             country (str | None): Partner country code.
-            start (str): First month, ``YYYY-MM``.
-            end (str | None): Last month, ``YYYY-MM``.
+            start (str): First month, ``YYYY-MM`` (or ``YYYY``, ``YYYY-Qn``:
+                its first month).
+            end (str | None): Last month, ``YYYY-MM``, inclusive (or ``YYYY``,
+                ``YYYY-Qn``: through its last month).
             countries_only (bool): Drop regional groupings and totals.
             tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
@@ -2596,8 +2623,10 @@ class _Cli:
             commodity (str | None): Classification code.
             level (str | None): Classification level.
             country (str | None): Partner country code.
-            start (str): First month, ``YYYY-MM``.
-            end (str | None): Last month, ``YYYY-MM``.
+            start (str): First month, ``YYYY-MM`` (or ``YYYY``, ``YYYY-Qn``:
+                its first month).
+            end (str | None): Last month, ``YYYY-MM``, inclusive (or ``YYYY``,
+                ``YYYY-Qn``: through its last month).
             countries_only (bool): Drop regional groupings and totals.
             tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
@@ -2641,8 +2670,10 @@ class _Cli:
             commodity (str | None): Classification code.
             level (str | None): Classification level.
             country (str | None): Partner country code.
-            start (str): First month, ``YYYY-MM``.
-            end (str | None): Last month, ``YYYY-MM``.
+            start (str): First month, ``YYYY-MM`` (or ``YYYY``, ``YYYY-Qn``:
+                its first month).
+            end (str | None): Last month, ``YYYY-MM``, inclusive (or ``YYYY``,
+                ``YYYY-Qn``: through its last month).
             countries_only (bool): Drop regional groupings and totals.
             tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
@@ -2686,8 +2717,10 @@ class _Cli:
             commodity (str | None): Classification code.
             level (str | None): Classification level.
             country (str | None): Partner country code.
-            start (str): First month, ``YYYY-MM``.
-            end (str | None): Last month, ``YYYY-MM``.
+            start (str): First month, ``YYYY-MM`` (or ``YYYY``, ``YYYY-Qn``:
+                its first month).
+            end (str | None): Last month, ``YYYY-MM``, inclusive (or ``YYYY``,
+                ``YYYY-Qn``: through its last month).
             countries_only (bool): Drop regional groupings and totals.
             tidy (bool): Long ``date`` / dimensions / ``value`` / ``unit`` rows.
 
