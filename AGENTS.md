@@ -18,6 +18,9 @@ Layout:
   `__init__.py` re-exports; `__main__.py` enables `python -m`).
 - `tests/`: network-mocked pytest suite (no API calls).
 - `outputs/`: default destination for CLI extracts (contents gitignored).
+- `docs/`: Sphinx site (MyST Markdown pages, autodoc API reference); built by
+  `.github/workflows/docs.yml` on every push and PR, uploaded as an artifact,
+  not deployed. Build output (`docs/_build/`) is gitignored.
 
 ## Setup
 
@@ -40,16 +43,18 @@ not need one.
 
 ## Quality gate (must pass before every commit)
 
-CI runs exactly these; run them locally first:
+CI runs exactly these (the docs build in the separate `Docs` workflow); run
+them locally first:
 
 ```bash
 uv run ruff check .
 uv run ruff format --check .
-uv run codespell src tests README.md CHANGELOG.md
+uv run codespell src tests docs README.md CHANGELOG.md
 uv run deptry src
 uv run interrogate -c pyproject.toml src tests         # docstring coverage >= 95%
 uv run mypy                                             # strict
 uv run pytest                                           # also checks pyproject == CITATION
+uv run --group docs sphinx-build -W --keep-going -b html docs docs/_build/html   # docs build, warnings are errors
 ```
 
 Do not weaken the gate to make it pass. Fix the code, or if a rule is genuinely

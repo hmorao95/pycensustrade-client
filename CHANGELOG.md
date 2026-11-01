@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Documentation site under `docs/` (Sphinx with the PyData theme and MyST
+  Markdown): installation, usage, an autodoc API reference, a glossary and the
+  changelog. `.github/workflows/docs.yml` builds it on every push and pull
+  request with warnings as errors and uploads the HTML as a `docs-html`
+  artifact; it is not deployed. A `docs` dependency group provides Sphinx, the
+  theme and MyST; build locally with
+  `uv run --group docs sphinx-build docs docs/_build/html`.
 - CLI flag `--no-cache`, accepted before or after any command, to skip the
   on-disk response cache. By default the CLI still caches in
   `~/.cache/census_trade`.

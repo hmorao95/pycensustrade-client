@@ -303,10 +303,19 @@ CLI quiet) or `error`. When a command fails, the short error is printed as befor
 and the full traceback goes to the log (visible with `--log-level debug`, always
 kept in `--log-file`).
 
+## Documentation
+
+A Sphinx site (installation, usage, API reference, glossary and changelog) lives
+in `docs/`. Build it locally with
+`uv run --group docs sphinx-build docs docs/_build/html`, then open
+`docs/_build/html/index.html`. CI builds it on every push and pull request and
+keeps the HTML as a downloadable `docs-html` artifact of the run; it is not
+deployed.
+
 ## Development
 
 See [AGENTS.md](AGENTS.md) for the quality gate (ruff, codespell, deptry,
-interrogate, strict mypy and pytest), which CI runs on every push. The tests use
+interrogate, strict mypy, pytest and the docs build), which CI runs on every push. The tests use
 a fake HTTP session and never call the API.
 
 ## Citation
