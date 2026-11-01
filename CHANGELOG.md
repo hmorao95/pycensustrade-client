@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   unrelated words; they are still masked inside URLs.
 - The filter also sits on `urllib3.util.retry`, which logs the full request URL
   (key included) when a request is retried or given up on.
+- CI fails when test coverage drops below 96%: `fail_under = 96` in
+  `[tool.coverage.report]`, which `uv run pytest` enforces (coverage was
+  98.84% when the threshold was set).
 
 ### Fixed
 
