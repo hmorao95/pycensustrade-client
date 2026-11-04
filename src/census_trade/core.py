@@ -982,6 +982,10 @@ def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
     """
     Compare two aligned columns, counting two missing values as equal.
 
+    In text columns a blank also equals a missing value: the API sends an
+    empty ``UNIT_QY1`` as ``""``, which reads back from the stored CSV as
+    missing.
+
     Args:
         fresh (pd.Series): The freshly fetched values.
         prior (pd.Series): The stored values, on the same index.
@@ -994,9 +998,9 @@ def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
         a = pd.to_numeric(fresh, errors="coerce").astype("float64")
         b = pd.to_numeric(prior, errors="coerce").astype("float64")
         return ~((a == b) | (a.isna() & b.isna()))
-    a_text, b_text = fresh.astype("string"), prior.astype("string")
-    same = (a_text == b_text).fillna(value=False) | (a_text.isna() & b_text.isna())
-    return ~same.astype(bool)
+    a_text = fresh.astype("string").fillna("")
+    b_text = prior.astype("string").fillna("")
+    return ~(a_text == b_text).astype(bool)
 
 
 def _select_new(
@@ -1050,7 +1054,8 @@ def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
     """
     if not path.exists() or path.stat().st_size == 0:
         return fresh.iloc[0:0]
-    frame = pd.read_csv(path, dtype=str)
+    # Only a blank cell is missing, so codes such as "NA" or "NULL" stay text.
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     for column in frame.columns:
         if _is_measure(column) or column == "value":
             frame[column] = pd.to_numeric(frame[column], errors="coerce")

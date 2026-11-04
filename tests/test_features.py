@@ -376,6 +376,49 @@ def test_new_observations(tmp_path: Path) -> None:
     )
 
 
+def test_update_csv_blank_unit_is_not_a_revision(tmp_path: Path) -> None:
+    """A blank ``UNIT_QY1`` reads back as missing; a rerun changes nothing."""
+    blank = _row("5520", "VIETNAM", "2024-01", 1000)
+    blank[_HEADER.index("UNIT_QY1")] = ""
+    rows = [_HEADER, blank, _row("0003", "EUROPEAN UNION", "2024-01", 100)]
+    path = tmp_path / "coffee.csv"
+    client = _client(response=_FakeResponse(200, rows))
+    client.update_csv(path, "imports/hs", start="2024-01")
+    before = path.read_bytes()
+    again = client.update_csv(path, "imports/hs", start="2024-01")
+    assert again.empty
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("tidy", [False, True])
+def test_update_csv_keeps_na_code_as_text(tmp_path: Path, *, tidy: bool) -> None:
+    """A code such as ``"NA"`` stays text, so a rerun adds no duplicate."""
+    rows = _rows("2024-01")
+    rows[1][_HEADER.index("CTY_CODE")] = "NA"
+    rows[2][_HEADER.index("CTY_NAME")] = "NULL"
+    path = tmp_path / "coffee.csv"
+    client = _client(response=_FakeResponse(200, rows))
+    client.update_csv(path, "imports/hs", start="2024-01", tidy=tidy)
+    before = path.read_bytes()
+    again = client.update_csv(path, "imports/hs", start="2024-01", tidy=tidy)
+    assert again.empty
+    assert path.read_bytes() == before
+    held = core._read_existing(path, again)
+    code, name = ("country_code", "country_name") if tidy else ("CTY_CODE", "CTY_NAME")
+    assert "NA" in set(held[code])
+    assert "NULL" in set(held[name])
+    measure = "value" if tidy else "GEN_VAL_MO"
+    assert pd.api.types.is_numeric_dtype(held[measure])
+    assert held["date"].dtype == "datetime64[ns]"
+
+
+def test_differs_blank_equals_missing() -> None:
+    """Blank and missing text compare equal either way round; values do not."""
+    fresh = pd.Series(["", None, "KG", "KG"], dtype=object)
+    prior = pd.Series([None, "", "KG", "T"], dtype=object)
+    assert core._differs(fresh, prior).tolist() == [False, False, False, True]
+
+
 def test_read_existing_empty_file(tmp_path: Path) -> None:
     """An empty file counts as nothing held."""
     path = tmp_path / "empty.csv"

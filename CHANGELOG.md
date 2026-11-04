@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   longer crash when a compared column goes between missing and a value. A
   cache entry left half-written by a crash is re-fetched instead of raising.
   A zero-byte stored CSV now counts as no prior extract.
+- `update_csv` no longer reports a revision and rewrites the file on every
+  run when a row has a blank text field such as `UNIT_QY1`. The blank came
+  back from the stored CSV as missing and was compared as a change; blank
+  and missing now compare equal, so an unchanged rerun leaves the file alone.
+  Reading the stored CSV back also keeps codes and names such as `"NA"`
+  or `"NULL"` as text (they were read as missing, so the next run added
+  those rows again as duplicates); only a blank cell counts as missing.
 
 ## [0.3.1] - 2026-11-03
 
