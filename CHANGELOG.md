@@ -7,14 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-04
+
 ### Fixed
 
-- wrapkit is now pinned at v0.2.4 (was v0.2.1). Incremental updates keep
-  codes such as `"NA"` as text when they read back the stored CSV (they
-  were read as missing, so those rows turned into duplicates), and no
-  longer crash when a compared column goes between missing and a value. A
-  cache entry left half-written by a crash is re-fetched instead of raising.
-  A zero-byte stored CSV now counts as no prior extract.
 - `update_csv` no longer reports a revision and rewrites the file on every
   run when a row has a blank text field such as `UNIT_QY1`. The blank came
   back from the stored CSV as missing and was compared as a change; blank
@@ -22,10 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   Reading the stored CSV back also keeps codes and names such as `"NA"`
   or `"NULL"` as text (they were read as missing, so the next run added
   those rows again as duplicates); only a blank cell counts as missing.
-- wrapkit is now pinned at v0.2.5 (was v0.2.4). Incremental updates match
-  a numeric key whether it reads `110` or `110.0` (a key column turns
-  float when a fetch has a gap in it), so a revised row replaces the
-  stored one instead of being added next to it.
+- wrapkit is now pinned at v0.2.6 (was v0.2.1), which brings these fixes:
+  - A cache entry left half-written by a crash is fetched again instead of
+    raising.
 
 ## [0.3.1] - 2026-11-03
 
@@ -176,7 +171,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   logged, written to disk or used in a cache filename, and it is removed from
   every error message, since the Census API carries it in the request URL.
 
-[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/hmorao95/census-trade-api/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/hmorao95/census-trade-api/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/hmorao95/census-trade-api/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hmorao95/census-trade-api/compare/v0.1.1...v0.2.0
