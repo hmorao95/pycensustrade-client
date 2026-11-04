@@ -1,6 +1,6 @@
 [project]
 name = "census-trade-api"
-version = "0.3.0"
+version = "0.3.1"
 description = "Python wrapper for the U.S. Census Bureau international trade API: monthly imports and exports by HS, NAICS and end-use code, with freight charges, unit values and containerized shipments, as tidy pandas DataFrames."
 readme = "README.md"
 requires-python = ">=3.10"
