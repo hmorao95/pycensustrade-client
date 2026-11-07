@@ -376,6 +376,57 @@ def test_new_observations(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("tidy", [False, True])
+def test_update_csv_rejects_other_shape(tmp_path: Path, *, tidy: bool) -> None:
+    """A run in the other shape raises and leaves the stored CSV untouched."""
+    path = tmp_path / "coffee.csv"
+    _client().update_csv(path, "imports/hs", start="2024-01", tidy=tidy)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="tidy=True"):
+        _client({"2024-01": 5}).update_csv(
+            path, "imports/hs", start="2024-01", tidy=not tidy
+        )
+    assert path.read_bytes() == before
+    with pytest.raises(ValueError, match="extract"):
+        _client().new_observations(path, "imports/hs", start="2024-01", tidy=not tidy)
+
+
+def test_update_csv_keeps_commodities_apart(tmp_path: Path) -> None:
+    """A query by level alone keeps one row per commodity, run after run."""
+    header = ["CTY_CODE", "CTY_NAME", "GEN_VAL_MO", "I_COMMODITY", "COMM_LVL", "time"]
+    rows = [
+        header,
+        ["5700", "CHINA", "100", "01", "HS2", "2024-01"],
+        ["5700", "CHINA", "200", "02", "HS2", "2024-01"],
+    ]
+    client = _client(response=_FakeResponse(200, rows))
+    path = tmp_path / "hs2.csv"
+    for _ in range(2):
+        client.update_csv(
+            path, "imports/hs", level="HS2", country="5700", start="2024-01"
+        )
+    stored = pd.read_csv(path, dtype=str)
+    assert sorted(stored["I_COMMODITY"]) == ["01", "02"]
+
+
+def test_update_csv_refuses_rows_sharing_a_key(tmp_path: Path) -> None:
+    """Rows a custom variable list cannot tell apart raise before any write."""
+    header = ["CTY_CODE", "CTY_NAME", "GEN_VAL_MO", "COMM_LVL", "time"]
+    rows = [
+        header,
+        ["5700", "CHINA", "100", "HS2", "2024-01"],
+        ["5700", "CHINA", "200", "HS2", "2024-01"],
+    ]
+    client = _client(response=_FakeResponse(200, rows))
+    path = tmp_path / "hs2.csv"
+    wanted = "CTY_CODE,CTY_NAME,GEN_VAL_MO"
+    with pytest.raises(ValueError, match="share a key"):
+        client.update_csv(path, "imports/hs", variables=wanted, level="HS2")
+    assert not path.exists()
+    with pytest.raises(ValueError, match="commodity code"):
+        client.new_observations(path, "imports/hs", variables=wanted, level="HS2")
+
+
 def test_update_csv_blank_unit_is_not_a_revision(tmp_path: Path) -> None:
     """A blank ``UNIT_QY1`` reads back as missing; a rerun changes nothing."""
     blank = _row("5520", "VIETNAM", "2024-01", 1000)

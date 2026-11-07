@@ -300,6 +300,9 @@ def test_default_variables_by_endpoint() -> None:
     assert "GEN_QY1_MO" not in CensusTrade._default_variables("imports/naics")
     assert "QTY_1_MO" in CensusTrade._default_variables("exports/hs")
     assert "ALL_VAL_MO" in CensusTrade._default_variables("exports/enduse")
+    # The commodity code is always requested: the API echoes only predicates.
+    for name, (code, _) in core._ENDPOINTS.items():
+        assert CensusTrade._default_variables(name)[-1] == code
 
 
 def test_no_rows_gives_an_empty_frame(tmp_path: Path) -> None:

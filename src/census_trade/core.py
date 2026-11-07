@@ -1003,6 +1003,32 @@ def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
     return ~(a_text == b_text).astype(bool)
 
 
+def _check_unique_keys(fresh: pd.DataFrame) -> None:
+    """
+    Refuse a fetched frame whose rows do not each have their own key.
+
+    The upsert keys a row on its code columns (see :func:`_row_key_columns`).
+    A query whose variables leave out a code that tells its rows apart (the
+    commodity code on a query by level only, say) would have its rows merged
+    into one, so it is refused before anything is written.
+
+    Args:
+        fresh (pd.DataFrame): The rows just fetched.
+
+    Raises:
+        ValueError: If two rows share a key.
+    """
+    keys = _row_key_columns(fresh)
+    duplicated = _row_keys(fresh, keys).duplicated()
+    if duplicated.any():
+        msg = (
+            f"{int(duplicated.sum())} fetched rows share a key ({', '.join(keys)}) "
+            "with another row, so updating would merge them; request the code "
+            "variable that tells them apart (such as the endpoint's commodity code)"
+        )
+        raise ValueError(msg)
+
+
 def _select_new(
     fresh: pd.DataFrame, existing: pd.DataFrame, *, include_revisions: bool = True
 ) -> pd.DataFrame:
@@ -1051,9 +1077,20 @@ def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
     Returns:
         pd.DataFrame: The rows held; empty (with ``fresh``'s columns) if the
         file is missing or empty.
+
+    Raises:
+        ValueError: If the file is in the other shape than ``fresh`` (a tidy
+            file updated without ``tidy=True``, or the reverse): merging the
+            two would collapse the stored rows and rewrite the file.
     """
     if not path.exists() or path.stat().st_size == 0:
         return fresh.iloc[0:0]
+    stored_tidy = _is_tidy(pd.read_csv(path, nrows=0))
+    if stored_tidy != _is_tidy(fresh):
+        shape = "tidy" if stored_tidy else "default"
+        flag = "with" if stored_tidy else "without"
+        msg = f"{path} holds a {shape} extract; update it {flag} tidy=True"
+        raise ValueError(msg)
     # Only a blank cell is missing, so codes such as "NA" or "NULL" stay text.
     frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     for column in frame.columns:
@@ -1296,14 +1333,18 @@ class _CensusBase:
             name (str): A validated endpoint name.
 
         Returns:
-            list[str]: Partner, value, charge and weight variables, plus the
-            quantity fields on the HS endpoints.
+            list[str]: Partner, value, charge and weight variables, the
+            quantity fields on the HS endpoints, and the endpoint's commodity
+            code (``I_COMMODITY``, ``NAICS``...). The API returns a predicate
+            only when it is one, so without the code a query that does not
+            name a commodity would leave the rows of different commodities
+            indistinguishable.
         """
         imports = name.startswith("imports/")
         base = list(_DEFAULT_IMPORT_VARIABLES if imports else _DEFAULT_EXPORT_VARIABLES)
         if name.endswith("/hs"):
             base += list(_HS_IMPORT_EXTRA if imports else _HS_EXPORT_EXTRA)
-        return base
+        return [*base, _ENDPOINTS[name][0]]
 
     def _plan(
         self,
@@ -1702,7 +1743,8 @@ class CensusTrade(_CensusBase):
             endpoint (str): An endpoint such as ``"imports/hs"``.
             variables (str | Sequence[str] | None): Variables to request (a list
                 or a comma-separated string); ``None`` uses a default set of
-                partner, value, charge and weight fields.
+                partner, value, charge and weight fields and the endpoint's
+                commodity code.
             commodity (str | None): Classification code (HS, NAICS or end-use,
                 depending on the endpoint), for example ``"090111"``.
             level (str | None): Classification level (``COMM_LVL``), for example
@@ -1837,7 +1879,9 @@ class CensusTrade(_CensusBase):
         query and returns the rows whose key (``time`` and the code columns;
         in the tidy shape the dimension codes, ``variable`` and ``date``) is
         not in ``existing``, plus, with ``include_revisions``, rows whose
-        values changed.
+        values changed. Each fetched row must have its own key, or a
+        :class:`ValueError` is raised (a custom ``variables`` list without the
+        commodity code, on a query that does not name one, can break this).
 
         Args:
             existing (pd.DataFrame | str | Path): The rows held, or a CSV of
@@ -1851,6 +1895,7 @@ class CensusTrade(_CensusBase):
             pd.DataFrame: The new (and revised) rows; empty when up to date.
         """
         fresh = self._get_frame(endpoint, **kwargs)
+        _check_unique_keys(fresh)
         held = _coerce_existing(existing, fresh)
         new = _select_new(fresh, held, include_revisions=include_revisions)
         _log.info(
@@ -1869,7 +1914,9 @@ class CensusTrade(_CensusBase):
         :meth:`new_observations`): revised values overwrite the stored ones,
         new rows are added and rows the fresh pull does not cover are kept. If
         nothing changed the file is left untouched. Works in the default and
-        the ``tidy=True`` shape (use the same one on every run).
+        the ``tidy=True`` shape (use the same one on every run: a CSV in the
+        other shape raises :class:`ValueError`). A query whose rows do not
+        each have their own key (see :meth:`new_observations`) raises too.
 
         Args:
             path (str | Path): The CSV.
@@ -1882,6 +1929,7 @@ class CensusTrade(_CensusBase):
         """
         target = Path(path)
         fresh = self._get_frame(endpoint, **kwargs)
+        _check_unique_keys(fresh)
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             fresh.to_csv(target, index=False)

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Fixed
+
+- `update_csv` run in the other shape than the stored CSV (a file built
+  with `tidy=True` updated without it, or the reverse) silently destroyed
+  the file: the stored rows collapsed into a handful of mixed rows (a
+  35-row tidy file became 6). It now raises a `ValueError` naming the
+  file's shape before the file is touched; `new_observations` with a CSV
+  path checks the same.
+- The default `get_data` variables now include the endpoint's commodity
+  code (`I_COMMODITY`, `E_COMMODITY`, `NAICS`, `I_ENDUSE`, `E_ENDUSE`),
+  appended as the last requested column. The API returns a code only when
+  it is requested or used as a filter, so a query without `commodity`
+  (by `level`, say) returned rows of different commodities with nothing to
+  tell them apart, and `update_csv` merged them into one (two HS2 chapters
+  for one partner became one row). `update_csv` and `new_observations` also
+  now raise a `ValueError`, before writing anything, when fetched rows share
+  a key, as a custom `variables` list without the commodity code can still
+  cause.
+
 ## [0.3.2] - 2026-11-04
 
 ### Fixed
