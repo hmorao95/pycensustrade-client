@@ -32,6 +32,34 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   to Python 3.12 (`.python-version`), which reads it as UTF-8. CI still runs
   the checks on 3.10. The README gives workarounds for 3.10 and 3.11.
 
+### Security
+
+- wrapkit is now pinned at
+  [v0.2.9](https://github.com/hmorao95/wrapkit/releases/tag/v0.2.9) (was
+  v0.2.6), which brings these fixes:
+  - The API key is now also masked in records from `urllib3.connection`,
+    `urllib3.poolmanager` and `httpcore` (under httpx). urllib3 logs the full
+    request URL, key included, at WARNING when a response's headers fail to
+    parse, and httpcore logs response headers at DEBUG. Those loggers were
+    not covered, so a script or notebook with root log handlers could log the
+    key in clear.
+  - Cache entries are written through a temp file created exclusively under a
+    random name, owner-only on POSIX. Another account that can write the
+    cache directory can no longer redirect the write to another file. An
+    entry that is not a regular file is ignored.
+  - The CLI's one-line error message is masked by wrapkit too. census-trade
+    already masked the key in its own errors, so this is a second layer; the
+    output is unchanged.
+  - Also from v0.2.8:
+    - With `--log-file`, the traceback of a failed command now has the same
+      secrets masked as the log lines. It used to show them: an error that
+      quotes the request URL carried the key.
+    - A cache lifetime of 0 now always refetches. An entry written a moment
+      earlier could still be served when its file time was a hair ahead of
+      the clock.
+    - `--out ./data.csv` now writes to the current directory, as a path with
+      a folder should; it used to land in `outputs/data.csv`.
+
 ## [0.3.2] - 2026-11-04
 
 ### Fixed
