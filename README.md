@@ -331,7 +331,7 @@ affected.
 
 If you use this package, please cite it (see [CITATION.cff](CITATION.cff)):
 
-> Morão, H. (2026). *census-trade-api* (version 0.3.2). https://github.com/hmorao95/census-trade-api
+> Morão, H. (2026). *census-trade-api* (version 0.3.3). https://github.com/hmorao95/census-trade-api
 
 ## License
 
