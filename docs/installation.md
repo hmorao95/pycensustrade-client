@@ -37,4 +37,4 @@ ct = CensusTrade(api_key="your-key")
 
 The Census API carries the key in the request URL, so the wrapper removes it
 from every error message and from `urllib3`'s debug request logs. It is never
-written to disk or used in a cache filename. The test suite does not need a key.
+written to disk. The test suite does not need a key.

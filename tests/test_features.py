@@ -2,9 +2,7 @@
 Tests for tidy output, polars, incremental updates, Parquet and the async client.
 
 Nothing touches the network: the sync client answers from a fake ``requests``
-session, the async one from an ``httpx.MockTransport``. Every client gets
-``cache_dir=""`` (cache off) or a ``tmp_path`` directory, never the real
-``~/.cache/census_trade``.
+session, the async one from an ``httpx.MockTransport``.
 """
 
 from __future__ import annotations
@@ -134,13 +132,11 @@ class _FakeSession:
 
 def _client(
     values: dict[str, int] | None = None,
-    cache_dir: object = "",
     response: _FakeResponse | None = None,
 ) -> CensusTrade:
-    """A sync client on the fake session (no throttle, cache off by default)."""
+    """A sync client on the fake session (no throttle)."""
     return CensusTrade(
         api_key=_KEY,
-        cache_dir=cache_dir,  # type: ignore[arg-type]
         requests_per_second=None,
         session=_FakeSession(values, response),  # type: ignore[arg-type]
     )
@@ -166,9 +162,8 @@ def _handler(
 def _async(
     handler: Callable[[httpx.Request], object] | None = None, **kwargs: object
 ) -> AsyncCensusTrade:
-    """An async client on a mock transport (no throttle, cache off by default)."""
+    """An async client on a mock transport (no throttle)."""
     options: dict[str, object] = {
-        "cache_dir": "",
         "requests_per_second": None,
         **kwargs,
     }
@@ -579,32 +574,7 @@ def test_async_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_async_rejects_bad_concurrency() -> None:
     """max_concurrency must be positive."""
     with pytest.raises(ValueError, match="max_concurrency"):
-        AsyncCensusTrade(api_key=_KEY, cache_dir="", max_concurrency=0)
-
-
-def test_async_shares_the_cache(tmp_path: Path) -> None:
-    """A response cached by one client is served to the other without a request."""
-    cache = tmp_path / "cache"
-    sync = _client(cache_dir=cache)
-    expected = sync.get_data("imports/hs", start="2024-01")
-    seen: list[httpx.Request] = []
-
-    async def main() -> pd.DataFrame:
-        """Read from the cache, then fill it for a new month."""
-        async with _async(_handler(seen), cache_dir=cache) as ct:
-            cached = await ct.get_data("imports/hs", start="2024-01")
-            await ct.get_data("imports/hs", start="2023-12")
-            return cached
-
-    cached = run(main())
-    pd.testing.assert_frame_equal(cached, expected)
-    assert len(seen) == 1
-    session = sync.session
-    assert isinstance(session, _FakeSession)
-    calls = session.calls
-    sync.get_data("imports/hs", start="2023-12")
-    assert session.calls == calls  # Served from the async client's cache.
-    assert all(_KEY not in p.name for p in cache.iterdir())
+        AsyncCensusTrade(api_key=_KEY, max_concurrency=0)
 
 
 def test_async_owned_client_closed_and_user_agent(
@@ -624,9 +594,7 @@ def test_async_owned_client_closed_and_user_agent(
 
     async def main() -> AsyncCensusTrade:
         """Make one request with an owned client."""
-        async with AsyncCensusTrade(
-            api_key=_KEY, cache_dir="", requests_per_second=None
-        ) as ct:
+        async with AsyncCensusTrade(api_key=_KEY, requests_per_second=None) as ct:
             await ct.get_data("imports/hs", start="2024-01")
             return ct
 
@@ -646,7 +614,7 @@ def test_async_supplied_client_stays_open() -> None:
     async def main() -> None:
         """Use and leave the client."""
         async with AsyncCensusTrade(
-            api_key=_KEY, cache_dir="", requests_per_second=None, client=supplied
+            api_key=_KEY, requests_per_second=None, client=supplied
         ) as ct:
             await ct.get_data("imports/hs", start="2024-01")
         assert not supplied.is_closed

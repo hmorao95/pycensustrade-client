@@ -27,18 +27,17 @@ This module hides that behind a small, typed client. Concretely,
   * keeps a CSV current with new and revised rows (:meth:`update_csv`),
   * reshapes rows into a long ``date`` / dimensions / ``value`` / ``unit``
     frame (``tidy=True``) or returns polars (``as_polars=True``),
-  * caches raw responses on disk so repeat calls are cheap,
   * spaces network requests to at most one per second (:data:`RATE_LIMIT`),
     one budget shared by every client in the process,
   * retries transient failures (HTTP 429/5xx, connection errors, timeouts)
     with exponential backoff (``max_retries``).
 
 :class:`AsyncCensusTrade` is the async twin over ``httpx``; it fetches the
-yearly requests of a query concurrently and shares the disk cache.
+yearly requests of a query concurrently.
 
-The API key is a secret. It is never logged, written to disk or used in a cache
-filename, and it is removed from every error message this module raises, since
-the Census API carries it in the request URL.
+The API key is a secret. It is never logged or written to disk, and it is
+removed from every error message this module raises, since the Census API
+carries it in the request URL.
 
 The module also defines a small :class:`_Cli` facade that `python-fire
 <https://github.com/google/python-fire>`_ turns into a command-line interface.
@@ -72,21 +71,13 @@ import asyncio  # Runs the async client's yearly requests concurrently.
 import os  # Reads the CENSUS_API_KEY environment variable as a key fallback.
 import re  # Validates YYYY-MM months.
 import sys  # Reads the CLI's command-line arguments.
-from pathlib import Path  # Cross-platform filesystem paths for the cache/outputs.
+from pathlib import Path  # Cross-platform filesystem paths for the outputs.
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, overload
 
 import httpx  # Async HTTP client backing :class:`AsyncCensusTrade`.
 import pandas as pd  # The core tabular data type used throughout the module.
 import requests  # HTTP client for calling the Census API.
-from wrapkit.cache import (  # Shared disk cache and its default sentinel.
-    DEFAULT_CACHE_DIR,
-    DefaultCacheDir,
-    DiskCache,
-    cache_path,
-    resolve_cache_dir,
-)
 from wrapkit.cli import (  # Shared python-fire helpers.
-    bind_bool_flags,
     resolve_out,
     run,
     set_parse_fns,
@@ -116,7 +107,6 @@ if TYPE_CHECKING:
     import polars as pl
 
 __all__ = [
-    "DEFAULT_CACHE_DIR",
     "RATE_LIMIT",
     "AsyncCensusTrade",
     "CensusTrade",
@@ -247,9 +237,6 @@ _CLI_HANDLER_FLAG = "_census_trade_cli_handler"
 # those loggers and on the package logger. Records are never dropped.
 _REDACT_FILTER = RedactFilter(["key"]).install("census_trade")
 
-# The type of :data:`DEFAULT_CACHE_DIR`, under its earlier private name.
-_DefaultCacheDir = DefaultCacheDir
-
 # The CLI's file-log formatter, under its earlier private name.
 _PlainFormatter = PlainFormatter
 
@@ -298,66 +285,6 @@ def _redact(text: str, secret: str | None) -> str:
     return text.replace(secret, "***") if secret else text
 
 
-def _resolve_cache_dir(cache_dir: str | Path | DefaultCacheDir | None) -> Path | None:
-    """
-    Turn a ``cache_dir`` argument into the cache directory to use, if any.
-
-    :data:`DEFAULT_CACHE_DIR` maps to ``~/.cache/census_trade`` under the *current*
-    home directory; ``None`` and any other falsy value (such as ``""``) disable
-    the on-disk cache; anything else is taken as the directory path. Nothing is
-    created here; the clients create the directory themselves.
-
-    Args:
-        cache_dir (str | Path | DefaultCacheDir | None): The value passed to a
-            client constructor.
-
-    Returns:
-        Path | None: The cache directory, or ``None`` when caching is off.
-    """
-    return resolve_cache_dir(cache_dir, "census_trade")
-
-
-def _cache_path(
-    cache_dir: Path | None, endpoint: str, params: Sequence[tuple[str, str]]
-) -> Path | None:
-    """
-    Return the on-disk cache path for a request, or ``None`` when disabled.
-
-    The name is a SHA-256 digest of the endpoint and the request parameters with
-    the API key left out, so the secret never influences (or leaks into) the
-    cache key and two callers with different keys share one cached payload.
-
-    Args:
-        cache_dir (Path | None): Cache directory, or ``None`` if caching is off.
-        endpoint (str): The endpoint path below the base URL.
-        params (Sequence[tuple[str, str]]): Request parameters as (name, value)
-            pairs, possibly including the ``key`` pair.
-
-    Returns:
-        Path | None: The cache file path, or ``None`` if caching is disabled.
-    """
-    return cache_path(cache_dir, endpoint, params, hidden=["key"])
-
-
-def _disk_cache(cache_dir: Path | None, ttl_seconds: float) -> DiskCache:
-    """
-    Return the response cache for a client's current settings.
-
-    Built per request from the client's ``cache_dir`` and
-    ``cache_ttl_seconds``, so changing either attribute takes effect at once.
-    Its file names are those of :func:`_cache_path` (the key left out), and it
-    logs ``Cache hit`` / ``Cache expired`` lines at DEBUG.
-
-    Args:
-        cache_dir (Path | None): Cache directory, or ``None`` if caching is off.
-        ttl_seconds (float): Freshness window in seconds.
-
-    Returns:
-        DiskCache: The cache (never hits when ``cache_dir`` is ``None``).
-    """
-    return DiskCache(cache_dir, ttl_seconds, hidden=["key"], logger=_log)
-
-
 def _month(value: str | int, *, end: bool = False) -> pd.Period:
     """
     Parse a month, quarter or year bound into a monthly period.
@@ -402,7 +329,7 @@ def _time_chunks(start: str | int, end: str | int) -> list[str]:
     Split a month range into calendar-year ``time`` predicates.
 
     Long ranges are requested one calendar year at a time, which keeps each
-    response small and lets the cache reuse complete years.
+    response small.
 
     Args:
         start (str | int): First month, ``YYYY-MM``; a year or quarter starts
@@ -1114,19 +1041,14 @@ class _CensusBase:
     """
     What the sync and async clients share: settings, queries and results.
 
-    Everything here is free of I/O: the key, the cache directory and freshness
-    window, endpoint validation, the ``get`` list and predicates of a query,
+    Everything here is free of I/O: the key, the timeout and retry settings,
+    endpoint validation, the ``get`` list and predicates of a query,
     and turning the decoded payloads into a DataFrame. :class:`CensusTrade` and
     :class:`AsyncCensusTrade` add the transport.
 
     Args:
         api_key (str | None): Census API key, or ``None`` to read
             ``CENSUS_API_KEY``.
-        cache_dir (str | Path | DefaultCacheDir | None): Directory used to
-            cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
-            means ``~/.cache/census_trade`` (resolved when the client is built).
-            ``None`` (or ``""``) disables the on-disk cache.
-        cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
         requests_per_second (float | None): Network requests per second, at
             most :data:`RATE_LIMIT` (one per second); ``None`` means that
@@ -1137,8 +1059,6 @@ class _CensusBase:
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
-        cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = None,
         max_retries: int = _MAX_RETRIES,
@@ -1148,10 +1068,6 @@ class _CensusBase:
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | DefaultCacheDir | None): Cache directory;
-                :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
-                (or ``""``) to disable disk caching.
-            cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network requests per second,
                 at most :data:`RATE_LIMIT`; ``None`` for that limit.
@@ -1166,10 +1082,6 @@ class _CensusBase:
         self.max_retries = max_retries
         self.api_key = api_key or os.environ.get(_ENV_KEY)
         _register_secret(self.api_key)
-        self.cache_dir = _resolve_cache_dir(cache_dir)
-        if self.cache_dir:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_ttl_seconds = cache_ttl_hours * 3600.0
         self.timeout = timeout
         self.requests_per_second = requests_per_second
         self._retry = _retry_policy(max_retries)
@@ -1182,7 +1094,7 @@ class _CensusBase:
             str: A short representation saying whether a key is configured.
         """
         key = "set" if self.api_key else "missing"
-        return f"{type(self).__name__}(api_key={key}, cache_dir={self.cache_dir!s})"
+        return f"{type(self).__name__}(api_key={key})"
 
     def _key_params(self) -> list[tuple[str, str]]:
         """
@@ -1401,8 +1313,8 @@ class CensusTrade(_CensusBase):
     Client for the U.S. Census Bureau international trade timeseries API.
 
     One instance authenticates, lists endpoints and their variables, and pulls
-    monthly trade rows into tidy DataFrames. Network access, throttling and the
-    on-disk response cache are handled internally. The async twin is
+    monthly trade rows into tidy DataFrames. Network access, throttling and
+    retries are handled internally. The async twin is
     :class:`AsyncCensusTrade`, also reachable as ``CensusTrade.AsyncAPI``.
 
     Args:
@@ -1410,15 +1322,8 @@ class CensusTrade(_CensusBase):
             ``CENSUS_API_KEY`` environment variable is used; if neither is set,
             data queries raise :class:`ValueError`. Register for a free key at
             https://api.census.gov/data/key_signup.html.
-        cache_dir (str | Path | DefaultCacheDir | None): Directory used to
-            cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
-            means ``~/.cache/census_trade`` (resolved when the client is built).
-            ``None`` (or ``""``) disables the on-disk cache.
-        cache_ttl_hours (float): How long a cached response stays fresh. Trade
-            data are released monthly, so the 24-hour default is conservative.
         timeout (float): Per-request timeout in seconds.
-        requests_per_second (float | None): Network requests per second
-            (cache hits are never throttled). The Census Bureau publishes no
+        requests_per_second (float | None): Network requests per second. The Census Bureau publishes no
             limit; this client allows at most one request per second
             (:data:`RATE_LIMIT`), shared by every client in the process.
             ``None`` means that rate; a slower rate is allowed, a faster one
@@ -1441,8 +1346,6 @@ class CensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
-        cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = None,
         session: requests.Session | None = None,
@@ -1453,10 +1356,6 @@ class CensusTrade(_CensusBase):
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | DefaultCacheDir | None): Cache directory;
-                :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
-                (or ``""``) to disable disk caching.
-            cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network requests per second,
                 at most :data:`RATE_LIMIT`; ``None`` for that limit.
@@ -1467,8 +1366,6 @@ class CensusTrade(_CensusBase):
         """
         super().__init__(
             api_key,
-            cache_dir,
-            cache_ttl_hours,
             timeout,
             requests_per_second,
             max_retries,
@@ -1483,7 +1380,7 @@ class CensusTrade(_CensusBase):
         )
 
     # ------------------------------------------------------------------ #
-    # HTTP + cache
+    # HTTP
     # ------------------------------------------------------------------ #
     def _get(self, path: str, params: Sequence[tuple[str, str]]) -> requests.Response:
         """
@@ -1527,9 +1424,8 @@ class CensusTrade(_CensusBase):
         """
         Perform one GET against the API and return the decoded JSON payload.
 
-        Serves a fresh cached payload when one exists; otherwise calls the API
-        (see :meth:`_get` for the retries) and caches the result; only a
-        successful answer is ever cached. The Census API answers "no rows" with
+        Every call goes to the API (see :meth:`_get` for the retries); nothing
+        is stored on disk. The Census API answers "no rows" with
         HTTP 204 and an empty body, which is returned as an empty list. Errors
         come back as plain text with a 4xx status, or as an HTML page for a bad
         key; both are raised as :class:`RuntimeError` with the API key removed
@@ -1544,16 +1440,8 @@ class CensusTrade(_CensusBase):
         Returns:
             _Payload: The decoded payload (a list of rows, or a metadata dict).
         """
-        cache = _disk_cache(self.cache_dir, self.cache_ttl_seconds)
-        hit, cached = cache.get(path, params)
-        if hit:
-            cached_payload: _Payload = cached
-            return cached_payload
-
         resp = self._get(path, params)
-        payload = _decode(resp.status_code, resp.text, resp.json, self.api_key)
-        cache.put(path, params, payload)
-        return payload
+        return _decode(resp.status_code, resp.text, resp.json, self.api_key)
 
     # ------------------------------------------------------------------ #
     # Metadata
@@ -1889,9 +1777,8 @@ class AsyncCensusTrade(_CensusBase):
     and ``as_polars`` included) and the same rows. The yearly requests of one
     query run concurrently, at most ``max_concurrency`` at a time, while the
     throttle still spaces network requests (one budget with the sync
-    client). The disk cache (directory, file
-    format, key-free file names) is shared with the sync client, as are the
-    User-Agent, the error handling and the log lines.
+    client). The User-Agent, the error handling and the log lines are shared
+    with the sync client.
 
     Use it as an async context manager so the HTTP client is closed (or call
     :meth:`aclose`)::
@@ -1911,11 +1798,6 @@ class AsyncCensusTrade(_CensusBase):
     Args:
         api_key (str | None): Census API key, or ``None`` to read
             ``CENSUS_API_KEY``.
-        cache_dir (str | Path | DefaultCacheDir | None): Directory used to
-            cache raw API responses. The default, :data:`~census_trade.DEFAULT_CACHE_DIR`,
-            means ``~/.cache/census_trade`` (resolved when the client is built).
-            ``None`` (or ``""``) disables the on-disk cache.
-        cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
         requests_per_second (float | None): As for :class:`CensusTrade`: at
             most :data:`RATE_LIMIT`, ``None`` for that limit.
@@ -1930,8 +1812,6 @@ class AsyncCensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
-        cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
         requests_per_second: float | None = None,
         client: httpx.AsyncClient | None = None,
@@ -1943,10 +1823,6 @@ class AsyncCensusTrade(_CensusBase):
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            cache_dir (str | Path | DefaultCacheDir | None): Cache directory;
-                :data:`~census_trade.DEFAULT_CACHE_DIR` for ``~/.cache/census_trade``, ``None``
-                (or ``""``) to disable disk caching.
-            cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network requests per second,
                 at most :data:`RATE_LIMIT`; ``None`` for that limit.
@@ -1961,8 +1837,6 @@ class AsyncCensusTrade(_CensusBase):
         """
         super().__init__(
             api_key,
-            cache_dir,
-            cache_ttl_hours,
             timeout,
             requests_per_second,
             max_retries,
@@ -2011,7 +1885,7 @@ class AsyncCensusTrade(_CensusBase):
         return self._client
 
     # ------------------------------------------------------------------ #
-    # HTTP + cache
+    # HTTP
     # ------------------------------------------------------------------ #
     async def _get(
         self, path: str, params: Sequence[tuple[str, str]]
@@ -2055,7 +1929,7 @@ class AsyncCensusTrade(_CensusBase):
         """
         Perform one async GET and return the decoded JSON payload.
 
-        The async twin of :meth:`CensusTrade._request`: the same cache, throttle,
+        The async twin of :meth:`CensusTrade._request`: the same throttle,
         retries, HTTP 204 handling and errors, with the key removed from every
         message.
 
@@ -2067,16 +1941,8 @@ class AsyncCensusTrade(_CensusBase):
         Returns:
             _Payload: The decoded payload (a list of rows, or a metadata dict).
         """
-        cache = _disk_cache(self.cache_dir, self.cache_ttl_seconds)
-        hit, cached = cache.get(path, params)
-        if hit:
-            cached_payload: _Payload = cached
-            return cached_payload
-
         resp = await self._get(path, params)
-        payload = _decode(resp.status_code, resp.text, resp.json, self.api_key)
-        cache.put(path, params, payload)
-        return payload
+        return _decode(resp.status_code, resp.text, resp.json, self.api_key)
 
     # ------------------------------------------------------------------ #
     # Metadata
@@ -2276,14 +2142,13 @@ class _Cli:
     returned DataFrame's attributes instead of its rows.
 
     The constructor's parameters become global flags, accepted with any
-    command: ``--no-cache``, ``--log-level`` and ``--log-file``.
+    command: ``--log-level`` and ``--log-file``.
     """
 
     def __init__(
         self,
         log_level: str = "WARNING",
         log_file: str | None = None,
-        no_cache: bool = False,
     ) -> None:
         """
         Set up CLI logging and the default client.
@@ -2296,11 +2161,9 @@ class _Cli:
                 stderr, so command output on stdout stays clean.
             log_file (str | None): Append a full DEBUG log with timestamps to
                 this file. A bare filename is written into ``outputs/``.
-            no_cache (bool): Disable the on-disk response cache (``--no-cache``);
-                by default responses are cached in the default directory.
         """
         _configure_logging(log_level, self._resolve_out(log_file) if log_file else None)
-        self._ct = CensusTrade(cache_dir=None) if no_cache else CensusTrade()
+        self._ct = CensusTrade()
 
     def endpoints(self) -> str:
         """
@@ -2586,30 +2449,9 @@ def _keep_codes_as_text() -> None:
 
 
 #: Boolean CLI flags that :func:`main` pins to ``True`` when given bare, so that
-#: ``--tidy`` or ``--countries-only`` before a positional argument (or
-#: ``--no-cache`` before the subcommand) does not swallow the next word as its
-#: value. ``--tidy=False`` and ``--notidy`` still switch a flag off.
-_BOOL_FLAGS = ("no_cache", "tidy", "countries_only")
-
-
-def _bind_no_cache_flag(argv: list[str]) -> list[str]:
-    """
-    Pin a bare ``--no-cache`` to ``True`` wherever it appears on the command line.
-
-    Fire lets a bare ``--flag`` take the next word as its value, so in
-    ``census-trade --no-cache endpoints`` the subcommand name would be swallowed as the
-    value of ``--no-cache``. Rewriting ``--no-cache`` (or ``--no_cache``) to
-    ``--no_cache=True`` makes the flag work before or after the subcommand.
-    Arguments after a standalone ``--`` (Fire's own flags such as ``--help``)
-    are left untouched.
-
-    Args:
-        argv (list[str]): The command-line arguments, without the program name.
-
-    Returns:
-        list[str]: A new argument list with ``--no-cache`` bound explicitly.
-    """
-    return bind_bool_flags(argv, ["no_cache"])
+#: ``--tidy`` or ``--countries-only`` before a positional argument does not
+#: swallow the next word as its value. ``--tidy=False`` and ``--notidy`` still switch a flag off.
+_BOOL_FLAGS = ("tidy", "countries_only")
 
 
 def main() -> None:

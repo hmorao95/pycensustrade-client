@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   retry helpers in place of their own copies; the retry log lines are
   unchanged.
 
+### Removed
+
+- **Breaking:** the on-disk response cache is gone. `CensusTrade` and
+  `AsyncCensusTrade` no longer take `cache_dir` or `cache_ttl_hours` and no
+  longer have the `cache_dir` and `cache_ttl_seconds` attributes; the
+  `census_trade.DEFAULT_CACHE_DIR` constant and the CLI's `--no-cache` flag are
+  removed. Every call now goes to the API, so repeating a query repeats its
+  requests. The extra requests still go through the strict one-request-per-second
+  throttle (`RATE_LIMIT`, from wrapkit's `Throttle`), shared by every client in
+  the process. Nothing is written to `~/.cache/census_trade` any more; that
+  folder, left over from earlier versions, can be deleted by hand.
+
 ### Fixed
 
 - wrapkit v0.2.10 (pinned before v0.3.0): a cached answer whose file time is

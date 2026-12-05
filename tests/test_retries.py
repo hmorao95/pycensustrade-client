@@ -4,8 +4,7 @@ No network: the sync client gets a fake session that plays back a script of
 answers (statuses or exceptions), the async client an ``httpx.MockTransport``
 doing the same. Sleeps are patched out and recorded, and wrapkit's jitter is
 pinned to 1.0, so the waits can be asserted exactly. The request-limit tests at
-the end keep the real limit (the ``provider_limit`` fixture). The disk cache is either off or
-in ``tmp_path``, never the home directory.
+the end keep the real limit (the ``provider_limit`` fixture).
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import asyncio
 import json
 import logging
 import time
-from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -22,9 +20,6 @@ import requests
 import wrapkit.http
 
 from census_trade import AsyncCensusTrade, CensusTrade, RateLimitError, core
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _KEY = "SECRET-RETRY-KEY-456"
 _ROWS = [["GEN_VAL_MO", "time"], ["100", "2024-01"]]
@@ -81,14 +76,13 @@ def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def _sync(
-    *script: int | tuple[int, str] | Exception, cache_dir: object = "", **kwargs: object
+    *script: int | tuple[int, str] | Exception, **kwargs: object
 ) -> tuple[CensusTrade, _ScriptedSession]:
     """A sync client on a scripted session (no throttle unless asked)."""
     session = _ScriptedSession(*script)
     options: dict[str, object] = {"requests_per_second": None, **kwargs}
     ct = CensusTrade(
         api_key=_KEY,
-        cache_dir=cache_dir,  # type: ignore[arg-type]
         session=session,  # type: ignore[arg-type]
         **options,  # type: ignore[arg-type]
     )
@@ -98,7 +92,7 @@ def _sync(
 def _async(
     *script: int | tuple[int, str] | Exception, **kwargs: object
 ) -> tuple[AsyncCensusTrade, list[httpx.Request]]:
-    """An async client on a scripted mock transport (no throttle, no cache)."""
+    """An async client on a scripted mock transport (no throttle)."""
     steps = list(script)
     seen: list[httpx.Request] = []
 
@@ -114,7 +108,6 @@ def _async(
         return httpx.Response(status, text=f"error {status}", headers=headers)
 
     options: dict[str, object] = {
-        "cache_dir": "",
         "requests_per_second": None,
         **kwargs,
     }
@@ -217,9 +210,9 @@ def test_custom_max_retries(slept: list[float]) -> None:
 def test_negative_max_retries_is_rejected() -> None:
     """A negative retry count is a usage error."""
     with pytest.raises(ValueError, match="max_retries"):
-        CensusTrade(api_key=_KEY, cache_dir="", max_retries=-1)
+        CensusTrade(api_key=_KEY, max_retries=-1)
     with pytest.raises(ValueError, match="max_retries"):
-        AsyncCensusTrade(api_key=_KEY, cache_dir="", max_retries=-1)
+        AsyncCensusTrade(api_key=_KEY, max_retries=-1)
 
 
 @pytest.mark.parametrize(
@@ -281,29 +274,6 @@ def test_retry_log_line(slept: list[float], caplog: pytest.LogCaptureFixture) ->
     )
     assert _KEY not in caplog.text
     assert "key=" not in caplog.text
-
-
-def test_only_the_successful_answer_is_cached(
-    slept: list[float], tmp_path: Path
-) -> None:
-    """Failed attempts write nothing; the eventual success is cached and reused."""
-    cache = tmp_path / "cache"
-    ct, session = _sync(503, cache_dir=cache)
-    ct.get_data("imports/hs", start="2024-01")
-    files = list(cache.iterdir())
-    assert len(files) == 1
-    assert json.loads(files[0].read_text("utf-8")) == _ROWS
-    ct.get_data("imports/hs", start="2024-01")  # served from the cache
-    assert session.calls == 2
-
-
-def test_exhausted_retries_cache_nothing(slept: list[float], tmp_path: Path) -> None:
-    """A request that never succeeds leaves the cache empty."""
-    cache = tmp_path / "cache"
-    ct, _ = _sync(503, 503, cache_dir=cache, max_retries=1)
-    with pytest.raises(RuntimeError, match="HTTP 503"):
-        ct.get_data("imports/hs", start="2024-01")
-    assert list(cache.iterdir()) == []
 
 
 def test_every_attempt_is_throttled(
@@ -431,18 +401,6 @@ def test_async_every_attempt_is_throttled(
     assert throttled == [0, 1]
 
 
-def test_async_only_the_successful_answer_is_cached(
-    slept: list[float], tmp_path: Path
-) -> None:
-    """Async failed attempts write nothing; the success is cached."""
-    cache = tmp_path / "cache"
-    ct, _ = _async(500, cache_dir=cache)
-    _fetch_async(ct)
-    files = list(cache.iterdir())
-    assert len(files) == 1
-    assert json.loads(files[0].read_text("utf-8")) == _ROWS
-
-
 # --------------------------------------------------------------------------- #
 # Request limit (the real one: these tests request ``provider_limit``)
 # --------------------------------------------------------------------------- #
@@ -458,15 +416,15 @@ def test_rate_limit_constant(provider_limit: object) -> None:
 @pytest.mark.parametrize("rate", [None, 0, 1.0])
 def test_default_rate_is_the_limit(provider_limit: object, rate: float | None) -> None:
     """None, 0 and the limit's own rate all give one request per second."""
-    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=rate)
-    act = AsyncCensusTrade(api_key=_KEY, cache_dir="", requests_per_second=rate)
+    ct = CensusTrade(api_key=_KEY, requests_per_second=rate)
+    act = AsyncCensusTrade(api_key=_KEY, requests_per_second=rate)
     assert ct._throttle.interval == pytest.approx(1.0)
     assert act._throttle.interval == pytest.approx(1.0)
 
 
 def test_slower_rate_is_allowed(provider_limit: object) -> None:
     """A slower rate than the limit is kept."""
-    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=0.25)
+    ct = CensusTrade(api_key=_KEY, requests_per_second=0.25)
     assert ct._throttle.interval == pytest.approx(4.0)
 
 
@@ -476,30 +434,30 @@ def test_faster_rate_raises(
 ) -> None:
     """Asking for more than one request per second fails at construction."""
     with pytest.raises(RateLimitError, match="exceeds the provider's limit"):
-        client(api_key=_KEY, cache_dir="", requests_per_second=5.0)
+        client(api_key=_KEY, requests_per_second=5.0)
 
 
 def test_sync_and_async_share_one_budget(provider_limit: object) -> None:
     """Every client of api.census.gov draws on the same request history."""
-    one = CensusTrade(api_key=_KEY, cache_dir="")
-    two = CensusTrade(api_key=_KEY, cache_dir="")
-    act = AsyncCensusTrade(api_key=_KEY, cache_dir="")
+    one = CensusTrade(api_key=_KEY)
+    two = CensusTrade(api_key=_KEY)
+    act = AsyncCensusTrade(api_key=_KEY)
     assert one._throttle._state is two._throttle._state is act._throttle._state
 
 
 def test_sync_paging_and_retries_wait(
-    provider_limit: object, slept: list[float], tmp_path: Path
+    provider_limit: object, slept: list[float]
 ) -> None:
-    """Each yearly request and each retry waits a second; cache hits do not."""
-    ct, session = _sync(503, cache_dir=tmp_path / "cache")
+    """Each yearly request and each retry waits a second, repeat calls too."""
+    ct, session = _sync(503)
     ct.get_data("imports/hs", start="2023-01", end="2024-12")
     assert session.calls == 3  # 2023 (503, then 200) and 2024
     # Retry backoff 1.0, then a throttle wait before each later attempt.
     assert slept == pytest.approx([1.0, 1.0, 1.0], abs=0.1)
     slept.clear()
-    ct.get_data("imports/hs", start="2023-01", end="2024-12")  # cache hits
-    assert session.calls == 3
-    assert slept == []
+    ct.get_data("imports/hs", start="2023-01", end="2024-12")  # no cache: refetched
+    assert session.calls == 5
+    assert slept == pytest.approx([1.0, 1.0], abs=0.1)
 
 
 def test_async_paging_and_retries_wait(

@@ -24,8 +24,7 @@ Layout:
 
 Shared plumbing comes from [`wrapkit`](https://github.com/hmorao95/wrapkit),
 pinned by git tag in `pyproject.toml`: the package logger and key redaction
-filter, CLI logging and the `main()` runner, the `DEFAULT_CACHE_DIR` sentinel,
-cache file names and the disk cache, polars conversion, the CSV/Parquet/JSON
+filter, CLI logging and the `main()` runner, polars conversion, the CSV/Parquet/JSON
 writers and the Fire helpers. Fix shared bugs there, release a tag, then bump
 the pin here. The request limit (`RATE_LIMIT`, one request per second, a
 client choice: the Census Bureau publishes none), the throttles
@@ -102,22 +101,16 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
   `EM`). User-facing messages are fine.
 - **HTTP**: every request goes through the single `CensusTrade._request` choke
   point (`AsyncCensusTrade._request` for the async client), which handles
-  caching, throttling (every attempt waits on the client's throttle; never
+  throttling (every attempt waits on the client's throttle; never
   add a request that bypasses it, and never raise the rate above
   `RATE_LIMIT`), HTTP 204 (no rows) and error responses through the
-  shared `_disk_cache` / `_decode` helpers. Tests stub `session.get` (an
+  shared `_decode` helper. Responses are never stored on disk. Tests stub `session.get` (an
   `httpx.MockTransport` client for async); never hit the network in tests.
-- **Secrets**: the API key is never logged, written to a file, or included in a
-  cache filename (the cache key strips it out). The Census API carries the key in
+- **Secrets**: the API key is never logged or written to a file. The Census API carries the key in
   the request URL, so every error message passes through `_redact`, and log
   records pass through `_REDACT_FILTER` (a `wrapkit.log.RedactFilter`: the `key`
   pattern plus registered keys) on `census_trade`, `urllib3` and `httpx`. Keep it
   that way, and test it.
-- **Cache directory**: every client's `cache_dir` defaults to the
-  `DEFAULT_CACHE_DIR` sentinel, which `_resolve_cache_dir` maps to
-  `~/.cache/census_trade` when the client is built (never at import); `None` (or
-  any falsy value) disables the disk cache. Internal code that wants no cache
-  passes `cache_dir=None` (as the CLI's `--no-cache` does).
 - **Line length**: formatter targets 88; `E501` allows up to 150.
 - **Imports**: fire is never imported at module level: the wrapkit CLI
   helpers that `main()` calls (`run`, `set_parse_fns`) import it lazily.
@@ -127,9 +120,6 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
 - Never hit the network. Stub `session.get` with the fake session in
   `tests/test_census_trade.py` (`_FakeSession`, `_client`).
 - CLI tests drive fire directly: `fire.Fire(cli, command=[...])`.
-- Tests never touch the real home directory: the autouse `home` fixture in
-  `tests/conftest.py` points `Path.home()` at a fresh temporary directory for
-  every test (request `home` to inspect it).
 - Add tests for every new behavior; keep coverage healthy.
 
 ## Dependencies

@@ -18,8 +18,8 @@ The wrapper lists the supported endpoints and their variables, fetches monthly
 rows into tidy [pandas](https://pandas.pydata.org/) DataFrames (long ranges are
 split into calendar-year requests, numeric fields become numbers, a parsed
 `date` column is added), drops regional groupings on request, adds freight and
-unit-value measures, and exports to CSV, Excel, Parquet or JSON — with a disk
-cache, throttling, retries, a synchronous and an asynchronous client, and a
+unit-value measures, and exports to CSV, Excel, Parquet or JSON — with
+throttling, retries, a synchronous and an asynchronous client, and a
 [python-fire](https://github.com/google/python-fire) command-line interface.
 
 ```python

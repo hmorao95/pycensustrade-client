@@ -39,8 +39,7 @@ details:
   per kilogram, and containerized freight charges per kilogram and as a share of
   value.
 - Exports to CSV, Excel, Parquet or JSON, from Python or the command line.
-- Caches raw responses on disk (24-hour time-to-live) and sends at most one
-  request per second (see [Request limits](#request-limits)).
+- Sends at most one request per second (see [Request limits](#request-limits)).
 - Retries transient failures (rate limiting, 5xx, dropped connections) with
   exponential backoff.
 
@@ -48,8 +47,7 @@ You need a free Census API key: register at
 <https://api.census.gov/data/key_signup.html>. The wrapper reads it from the
 `CENSUS_API_KEY` environment variable or a constructor argument. The Census API
 carries the key in the request URL, so the wrapper removes it from every error
-message and from `urllib3`'s debug request logs. It is never written to disk or
-used in a cache filename.
+message and from `urllib3`'s debug request logs. It is never written to disk.
 
 ## Installation
 
@@ -174,7 +172,7 @@ delta = ct.new_observations(
 `variables` and `get_data`, over `httpx`. The yearly requests of one query run
 concurrently, at most `max_concurrency` (default 4) at a time, behind the same
 throttle (one request per second, shared with the sync client; see
-[Request limits](#request-limits)); the disk cache is shared with the sync client.
+[Request limits](#request-limits)).
 
 ```python
 import asyncio
@@ -200,8 +198,8 @@ attempts (jittered by up to 20%, at most 30s each), or the number of seconds in 
 `Retry-After` header on a 429 or 503 (waited out in full up to 120s; a
 longer one is not retried and its answer becomes the error), for up to five
 attempts in all. Other 4xx answers (a bad query, a bad key) fail at once. When
-the retries run out, the usual `RuntimeError` is raised. Only successful answers
-are cached, and every attempt goes through the throttle. Each retry is logged at
+the retries run out, the usual `RuntimeError` is raised. Every attempt goes
+through the throttle. Each retry is logged at
 `WARNING` on the `census_trade` logger, without the key:
 
 ```text
@@ -217,30 +215,6 @@ retries on its own.
 ct = CensusTrade(max_retries=2)  # three attempts at most
 ```
 
-### Caching
-
-Raw API responses are cached on disk for 24 hours (`cache_ttl_hours`). Where
-is set by `cache_dir`:
-
-| `cache_dir` | Cache |
-|---|---|
-| omitted, or `DEFAULT_CACHE_DIR` | `~/.cache/census_trade` (the home directory is looked up when the client is built) |
-| `None` (or `""`) | off: nothing is read from or written to disk |
-| a path | that directory (created if missing) |
-
-```python
-from census_trade import DEFAULT_CACHE_DIR, CensusTrade
-
-CensusTrade()  # ~/.cache/census_trade
-CensusTrade(cache_dir=DEFAULT_CACHE_DIR)  # the same, explicitly
-CensusTrade(cache_dir=None)  # no disk cache
-CensusTrade(cache_dir="data/cache")  # a cache of your own
-```
-
-`AsyncCensusTrade` takes the same values and shares the cache with `CensusTrade`. On the
-command line the default directory is used; `--no-cache` (before or after the
-command) turns the cache off: `census-trade --no-cache endpoints`.
-
 ## Request limits
 
 The Census Bureau publishes no request rate for its data API. Its
@@ -251,7 +225,7 @@ own choice, defined as `census_trade.RATE_LIMIT`.
 
 Both clients space network requests at least one second apart: yearly chunks,
 async requests in flight, metadata calls and every retry all wait their turn.
-Cache hits do not wait. All clients in one Python process, sync and async,
+All clients in one Python process, sync and async,
 share that budget. There is no daily quota, so `QuotaExhausted` is never
 raised.
 
@@ -278,8 +252,7 @@ uv run census-trade get-data imports/hs --commodity 090111 --start 2024-01 --tid
 uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
 ```
 
-A bare filename is written under `outputs/`. Add `--no-cache` (before or after
-the command) to skip the on-disk response cache; see [Caching](#caching).
+A bare filename is written under `outputs/`.
 
 Codes keep their leading zeros and are passed on exactly as typed:
 `--commodity 00000` (the end-use code for green coffee) stays `00000` and
@@ -306,7 +279,7 @@ full list.
 ## Logging
 
 The library logs to the `census_trade` logger and stays silent until you attach a
-handler. Requests (with status and timing), cache hits and expiries, throttle
+handler. Requests (with status and timing), throttle
 sleeps and each yearly request go out at `DEBUG`; one summary line per fetch or
 export goes out at `INFO`. The API key is never logged: it is left out of the
 package's own lines, and masked as `***` in the URLs that `urllib3` logs.

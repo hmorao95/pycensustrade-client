@@ -122,13 +122,12 @@ class _FakeSession:
 
 
 def _client(
-    tmp_path: Path, routes: dict[tuple[str, str], _FakeResponse], cache: bool = False
+    routes: dict[tuple[str, str], _FakeResponse],
 ) -> tuple[CensusTrade, _FakeSession]:
-    """Build a client wired to a fake session (no throttle; cache optional)."""
+    """Build a client wired to a fake session (no throttle)."""
     session = _FakeSession(routes)
     ct = CensusTrade(
         api_key=_KEY,
-        cache_dir=tmp_path / "cache" if cache else "",
         requests_per_second=None,
         session=session,  # type: ignore[arg-type]
     )
@@ -194,7 +193,7 @@ def test_month_rejects_other_formats(value: str | bool) -> None:
 
 def test_get_data_year_alone_is_the_whole_year(tmp_path: Path) -> None:
     """``start="2024"`` without an end requests January through December."""
-    ct, session = _client(tmp_path, _DATA_ROUTES)
+    ct, session = _client(_DATA_ROUTES)
     ct.get_data("imports/hs", start="2024")
     assert [dict(p)["time"] for _, p in session.calls] == ["from 2024-01 to 2024-12"]
 
@@ -204,16 +203,6 @@ def test_rows_to_frame_drops_duplicate_columns() -> None:
     frame = core._rows_to_frame(_ROWS_2024)
     assert list(frame.columns).count("I_COMMODITY") == 1
     assert core._rows_to_frame([]).empty
-
-
-def test_cache_path_ignores_the_key(tmp_path: Path) -> None:
-    """The cache filename does not depend on, or contain, the key."""
-    a = core._cache_path(tmp_path, "imports/hs", [("get", "X"), ("key", _KEY)])
-    b = core._cache_path(tmp_path, "imports/hs", [("key", "other"), ("get", "X")])
-    assert a == b
-    assert a is not None
-    assert _KEY not in a.name
-    assert core._cache_path(None, "imports/hs", []) is None
 
 
 def test_redact() -> None:
@@ -236,7 +225,7 @@ def test_endpoints_table() -> None:
 
 def test_variables_are_public_and_sorted(tmp_path: Path) -> None:
     """Variable metadata needs no key and skips geography clauses."""
-    ct, session = _client(tmp_path, _DATA_ROUTES)
+    ct, session = _client(_DATA_ROUTES)
     ct.api_key = None
     table = ct.variables("/imports/hs/")
     assert list(table["name"]) == ["CTY_CODE", "GEN_VAL_MO"]
@@ -246,12 +235,12 @@ def test_variables_are_public_and_sorted(tmp_path: Path) -> None:
 def test_unknown_endpoint() -> None:
     """An unsupported endpoint is rejected before any request."""
     with pytest.raises(ValueError, match="Unknown endpoint"):
-        CensusTrade(api_key=_KEY, cache_dir="").get_data("imports/sitc")
+        CensusTrade(api_key=_KEY).get_data("imports/sitc")
 
 
 def test_get_data_stacks_years_and_converts(tmp_path: Path) -> None:
     """Two yearly requests are stacked, numbers converted, dates parsed."""
-    ct, session = _client(tmp_path, _DATA_ROUTES)
+    ct, session = _client(_DATA_ROUTES)
     frame = ct.get_data(
         "imports/hs", commodity="090111", level="HS6", start="2023-12", end="2024-01"
     )
@@ -269,7 +258,7 @@ def test_get_data_stacks_years_and_converts(tmp_path: Path) -> None:
 
 def test_get_data_countries_only(tmp_path: Path) -> None:
     """Groupings and totals are dropped on request."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct, _ = _client(_DATA_ROUTES)
     frame = ct.get_data(
         "imports/hs", start="2023-12", end="2024-01", countries_only=True
     )
@@ -278,7 +267,7 @@ def test_get_data_countries_only(tmp_path: Path) -> None:
 
 def test_get_data_variables_country_and_predicates(tmp_path: Path) -> None:
     """Custom variables, a partner code and raw predicates reach the request."""
-    ct, session = _client(tmp_path, _DATA_ROUTES)
+    ct, session = _client(_DATA_ROUTES)
     ct.get_data(  # type: ignore[call-overload]
         "exports/hs",
         variables="CTY_CODE, ALL_VAL_MO",
@@ -307,7 +296,7 @@ def test_default_variables_by_endpoint() -> None:
 
 def test_no_rows_gives_an_empty_frame(tmp_path: Path) -> None:
     """HTTP 204 (no data) yields an empty frame with the requested columns."""
-    ct, _ = _client(tmp_path, {})
+    ct, _ = _client({})
     frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2020-01")
     assert frame.empty
     assert list(frame.columns) == ["date", "GEN_VAL_MO"]
@@ -316,7 +305,7 @@ def test_no_rows_gives_an_empty_frame(tmp_path: Path) -> None:
 def test_missing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A data query without a key explains how to get one."""
     monkeypatch.delenv("CENSUS_API_KEY", raising=False)
-    ct = CensusTrade(cache_dir="", session=_FakeSession({}))  # type: ignore[arg-type]
+    ct = CensusTrade(session=_FakeSession({}))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="CENSUS_API_KEY"):
         ct.get_data("imports/hs", start="2024-01")
 
@@ -324,7 +313,7 @@ def test_missing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_key_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """The key is read from the environment and hidden from repr."""
     monkeypatch.setenv("CENSUS_API_KEY", _KEY)
-    ct = CensusTrade(cache_dir="")
+    ct = CensusTrade()
     assert ct.api_key == _KEY
     assert _KEY not in repr(ct)
     assert "api_key=set" in repr(ct)
@@ -342,7 +331,7 @@ def test_errors_never_reveal_the_key(
     tmp_path: Path, response: _FakeResponse, match: str
 ) -> None:
     """API errors become RuntimeError with the key removed."""
-    ct, _ = _client(tmp_path, {("imports/hs", "*"): response})
+    ct, _ = _client({("imports/hs", "*"): response})
     with pytest.raises(RuntimeError, match=match) as info:
         ct.get_data("imports/hs", start="2024-01")
     assert _KEY not in str(info.value)
@@ -358,7 +347,7 @@ def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
             raise requests.ConnectionError(msg)
 
     # max_retries=0: this checks the first failure (see test_retries.py).
-    ct = CensusTrade(api_key=_KEY, cache_dir="", session=_Broken(), max_retries=0)  # type: ignore[arg-type]
+    ct = CensusTrade(api_key=_KEY, session=_Broken(), max_retries=0)  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="failed") as info:
         ct.get_data("imports/hs", start="2024-01")
     assert _KEY not in str(info.value)
@@ -369,7 +358,7 @@ def test_urllib3_logs_never_reveal_the_key(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """urllib3's DEBUG request line is kept, with the key replaced."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct, _ = _client(_DATA_ROUTES)
     ct.get_data("imports/hs", start="2024-01")  # registers the key with the filter
     log = logging.getLogger("urllib3.connectionpool")
     with caplog.at_level(logging.DEBUG, logger="urllib3.connectionpool"):
@@ -385,18 +374,14 @@ def test_urllib3_logs_never_reveal_the_key(
     assert "Starting new HTTPS connection (1)" in caplog.text
 
 
-def test_cache_serves_repeat_calls(tmp_path: Path) -> None:
-    """A fresh cached payload is reused; an expired one is refetched."""
-    ct, session = _client(tmp_path, _DATA_ROUTES, cache=True)
-    ct.get_data("imports/hs", start="2024-01")
-    ct.get_data("imports/hs", start="2024-01")
-    assert len(session.calls) == 1
-    files = list((tmp_path / "cache").iterdir())
-    assert len(files) == 1
-    assert _KEY not in files[0].read_text("utf-8")
-    ct.cache_ttl_seconds = 0.0
-    ct.get_data("imports/hs", start="2024-01")
+def test_repeat_calls_always_hit_the_api(tmp_path: Path) -> None:
+    """Nothing is stored between calls: each call requests again, writing no file."""
+    ct, session = _client(_DATA_ROUTES)
+    first = ct.get_data("imports/hs", start="2024-01")
+    second = ct.get_data("imports/hs", start="2024-01")
     assert len(session.calls) == 2
+    pd.testing.assert_frame_equal(first, second)
+    assert not any(tmp_path.iterdir())
 
 
 def test_throttle_sleeps_between_requests(
@@ -405,20 +390,12 @@ def test_throttle_sleeps_between_requests(
     """The throttle waits for the shortfall; None does not turn it off."""
     slept: list[float] = []
     monkeypatch.setattr(time, "sleep", slept.append)
-    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=None)
+    ct = CensusTrade(api_key=_KEY, requests_per_second=None)
     ct._throttle.wait()
     assert slept == []  # the first request never waits
     ct._throttle.wait()
     assert len(slept) == 1
     assert 0 < slept[0] <= 1.0
-
-
-def test_default_cache_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no cache_dir, responses are cached under ~/.cache/census_trade."""
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    ct = CensusTrade(api_key=_KEY)
-    assert ct.cache_dir == tmp_path / ".cache" / "census_trade"
-    assert ct.cache_dir.is_dir()
 
 
 # --------------------------------------------------------------------------- #
@@ -434,7 +411,7 @@ def test_drop_aggregates() -> None:
 
 def test_add_freight_metrics(tmp_path: Path) -> None:
     """Freight measures are computed, with NaN where weight is zero."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct, _ = _client(_DATA_ROUTES)
     frame = add_freight_metrics(ct.get_data("imports/hs", start="2024-01"))
     viet = frame[frame["CTY_CODE"] == "5520"].iloc[0]
     assert viet["vessel_fob_per_kg"] == pytest.approx(2000 / 400)
@@ -454,7 +431,7 @@ def test_add_freight_metrics(tmp_path: Path) -> None:
 @pytest.mark.parametrize("writer", ["to_csv", "to_excel", "to_parquet", "to_json"])
 def test_writers(tmp_path: Path, writer: str) -> None:
     """Each writer creates its file."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct, _ = _client(_DATA_ROUTES)
     suffix = {
         "to_csv": "csv",
         "to_excel": "xlsx",
@@ -471,7 +448,7 @@ def test_writers(tmp_path: Path, writer: str) -> None:
 def _cli(tmp_path: Path) -> core._Cli:
     """Return a CLI facade wired to the fake API."""
     cli = core._Cli.__new__(core._Cli)
-    cli._ct, _ = _client(tmp_path, _DATA_ROUTES)
+    cli._ct, _ = _client(_DATA_ROUTES)
     return cli
 
 
@@ -490,7 +467,7 @@ def test_cli_listing(tmp_path: Path) -> None:
 
 def test_cli_bare_year_end_covers_the_whole_year(tmp_path: Path) -> None:
     """``--end 2024`` (an int after Fire's parsing) runs through 2024-12."""
-    ct, session = _client(tmp_path, _DATA_ROUTES)
+    ct, session = _client(_DATA_ROUTES)
     cli = core._Cli.__new__(core._Cli)
     cli._ct = ct
     fire.Fire(
@@ -542,7 +519,6 @@ def test_main_reports_errors(
 ) -> None:
     """Expected errors exit with code 1 and a one-line message."""
     monkeypatch.delenv("CENSUS_API_KEY", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(
         "sys.argv", ["census-trade", "get-data", "imports/hs", "--start", "2024-01"]
     )
@@ -693,7 +669,7 @@ def test_request_logs_without_the_key(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Request, status and per-request lines are logged, and the key never is."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct, _ = _client(_DATA_ROUTES)
     with caplog.at_level(logging.DEBUG, logger="census_trade"):
         ct.get_data("imports/hs", commodity="090111", start="2024-01")
     assert "GET imports/hs get=CTY_CODE" in caplog.text
@@ -703,26 +679,12 @@ def test_request_logs_without_the_key(
     assert "key=" not in caplog.text
 
 
-def test_cache_hit_and_expiry_are_logged(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A response served from the disk cache says so, as does an expired one."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES, cache=True)
-    ct.get_data("imports/hs", start="2024-01")
-    with caplog.at_level(logging.DEBUG, logger="census_trade"):
-        ct.get_data("imports/hs", start="2024-01")
-        ct.cache_ttl_seconds = 0.0
-        ct.get_data("imports/hs", start="2024-01")
-    assert "Cache hit: imports/hs" in caplog.text
-    assert "Cache expired: imports/hs" in caplog.text
-
-
 def test_throttle_sleep_is_logged(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A throttle wait is reported at DEBUG."""
     monkeypatch.setattr(time, "sleep", lambda _s: None)
-    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=1.0)
+    ct = CensusTrade(api_key=_KEY, requests_per_second=1.0)
     ct._throttle.wait()
     with caplog.at_level(logging.DEBUG, logger="census_trade"):
         ct._throttle.wait()
@@ -756,7 +718,7 @@ def test_redaction_masks_registered_key_outside_urls(
 ) -> None:
     """A key registered at construction is masked even outside a query string."""
     canary = "plain-text-canary-789"
-    CensusTrade(api_key=canary, cache_dir="")
+    CensusTrade(api_key=canary)
     with caplog.at_level(logging.DEBUG, logger="census_trade"):
         logging.getLogger("census_trade").debug("oops, key was %s", canary)
     assert canary not in caplog.text
@@ -765,7 +727,7 @@ def test_redaction_masks_registered_key_outside_urls(
 
 def test_short_keys_are_not_registered() -> None:
     """A tiny key is not masked as plain text, which would mangle other words."""
-    CensusTrade(api_key="k", cache_dir="")
+    CensusTrade(api_key="k")
     assert "k" not in core._REDACT_FILTER.secrets
 
 
@@ -773,7 +735,7 @@ def test_get_data_and_writer_log_summaries(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """get_data reports rows and requests at INFO; a writer reports its file."""
-    ct, _ = _client(tmp_path, _DATA_ROUTES)
+    ct, _ = _client(_DATA_ROUTES)
     out = tmp_path / "coffee.csv"
     with caplog.at_level(logging.INFO, logger="census_trade"):
         ct.to_csv(out, "imports/hs", start="2023-12", end="2024-01")
@@ -854,8 +816,6 @@ def test_cli_log_level_flag(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """--log-level works before or after the subcommand."""
-    # The real constructor builds a default client; keep its cache out of ~.
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     out = fire.Fire(core._Cli, command=command)
     assert "imports/hs" in out
     assert logging.getLogger("census_trade").level == logging.INFO
@@ -869,7 +829,6 @@ def test_main_writes_traceback_to_log_file(
     """On an expected error the log file keeps the full traceback."""
     log_file = tmp_path / "census.log"
     monkeypatch.delenv("CENSUS_API_KEY", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(
         sys,
         "argv",
