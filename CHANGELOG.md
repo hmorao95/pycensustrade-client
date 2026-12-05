@@ -7,12 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Changed
+
+- Both clients now send at most one request per second, a hard ceiling. The
+  Census Bureau publishes no request rate; this is the client's own choice,
+  stated as `census_trade.RATE_LIMIT` and in the new README section "Request
+  limits". The default `requests_per_second` goes from 5 to `None`, which now
+  means one per second; `None` and `0` no longer turn the throttle off, a
+  slower rate is still allowed, and a faster one raises `RateLimitError`
+  (exported from the package) when the client is built.
+- Every client in a process, sync and async, now shares one request budget.
+  The async client queues its concurrent requests behind that throttle instead
+  of booking its own slots; `max_concurrency` still caps requests in flight.
+- A numeric `Retry-After` on a 429 or 503 is now waited out in full up to
+  120 s (it was cut to 30 s); a longer one is not retried, and its answer is
+  raised as the usual `RuntimeError`.
+- wrapkit is now pinned at
+  [v0.3.1](https://github.com/hmorao95/wrapkit/releases/tag/v0.3.1) (was
+  v0.2.10). The clients use its `RateLimit`, `Throttle`/`AsyncThrottle` and
+  retry helpers in place of their own copies; the retry log lines are
+  unchanged.
+
 ### Fixed
 
-- wrapkit is now pinned at
-  [v0.2.10](https://github.com/hmorao95/wrapkit/releases/tag/v0.2.10) (was
-  v0.2.9): a cached answer whose file time is ahead of the clock is now
-  fetched again instead of being served as fresh.
+- wrapkit v0.2.10 (pinned before v0.3.0): a cached answer whose file time is
+  ahead of the clock is now fetched again instead of being served as fresh.
 
 ## [0.3.3] - 2026-11-18
 

@@ -28,6 +28,8 @@ This module hides that behind a small, typed client. Concretely,
   * reshapes rows into a long ``date`` / dimensions / ``value`` / ``unit``
     frame (``tidy=True``) or returns polars (``as_polars=True``),
   * caches raw responses on disk so repeat calls are cheap,
+  * spaces network requests to at most one per second (:data:`RATE_LIMIT`),
+    one budget shared by every client in the process,
   * retries transient failures (HTTP 429/5xx, connection errors, timeouts)
     with exponential backoff (``max_retries``).
 
@@ -68,10 +70,8 @@ from __future__ import annotations
 
 import asyncio  # Runs the async client's yearly requests concurrently.
 import os  # Reads the CENSUS_API_KEY environment variable as a key fallback.
-import random  # Jitters the retry backoff so clients do not retry in lockstep.
 import re  # Validates YYYY-MM months.
 import sys  # Reads the CLI's command-line arguments.
-import time  # The request throttle and the per-request timing log line.
 from pathlib import Path  # Cross-platform filesystem paths for the cache/outputs.
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, overload
 
@@ -92,6 +92,14 @@ from wrapkit.cli import (  # Shared python-fire helpers.
     set_parse_fns,
 )
 from wrapkit.frames import as_polars  # Lazy polars conversion.
+from wrapkit.http import (  # Shared request limit, throttles and retries.
+    AsyncThrottle,
+    RateLimit,
+    RetryPolicy,
+    Throttle,
+    aget_with_retries,
+    get_with_retries,
+)
 from wrapkit.io import write_frame  # Shared CSV/Parquet/JSON writer.
 from wrapkit.log import (  # Shared logging and key redaction.
     LOG_LEVELS,
@@ -109,6 +117,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_CACHE_DIR",
+    "RATE_LIMIT",
     "AsyncCensusTrade",
     "CensusTrade",
     "add_freight_metrics",
@@ -197,27 +206,26 @@ _DIST_NAME = "census-trade-api"
 # Concurrent requests an AsyncCensusTrade makes by default.
 _MAX_CONCURRENCY = 4
 
-# Retry policy shared by both clients. Rate limiting (429) and server-side
-# hiccups (5xx gateway/availability errors) are retried; every other 4xx means
-# the request itself is wrong and fails at once.
+# The Census Bureau publishes no request rate for its data API: the query
+# limits page names only the 50 variables per query and the key requirement.
+# This client chooses one request per second, a hard ceiling for every client
+# in the process (sync and async share the budget through the throttle key).
+RATE_LIMIT = RateLimit(
+    requests_per_second=1.0,
+    source=(
+        "no published limit; client default "
+        "(https://www.census.gov/data/developers/guidance/api-user-guide.Query_Limits.html, "
+        "read 2026-12-05)"
+    ),
+)
+
+# Throttle key: every client of this host draws on one request budget.
+_HOST = "api.census.gov"
+
+# Retries shared by both clients. Rate limiting (429) and server-side hiccups
+# (5xx gateway/availability errors) are retried; every other 4xx means the
+# request itself is wrong and fails at once.
 _MAX_RETRIES = 4  # retries after the first attempt, so five attempts in all
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-# Statuses whose numeric ``Retry-After`` header sets the wait.
-_RETRY_AFTER_STATUSES = frozenset({429, 503})
-_RETRY_BACKOFF = 1.0  # first wait in seconds; doubled for each further retry
-_RETRY_MAX_WAIT = 30.0  # cap on any single wait, a server's Retry-After included
-# Transport failures worth another try (a refused or dropped connection, a
-# timeout, a truncated body); anything else, such as a malformed URL, is not.
-_RETRY_ERRORS = (
-    requests.ConnectionError,
-    requests.Timeout,
-    requests.exceptions.ChunkedEncodingError,
-)
-_ASYNC_RETRY_ERRORS = (
-    httpx.TimeoutException,
-    httpx.NetworkError,
-    httpx.RemoteProtocolError,
-)
 
 
 # The package logger. As a library it only emits records; nothing is printed
@@ -548,81 +556,22 @@ def add_freight_metrics(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _jitter() -> float:
+def _retry_policy(max_retries: int) -> RetryPolicy:
     """
-    Return a random factor that spreads retry waits by plus or minus 20%.
+    Return the retry rules for a client with ``max_retries`` retries.
 
-    Clients that failed together would otherwise retry together; the jitter
-    breaks that up. Tests patch this to 1.0 to get exact waits.
+    HTTP 429, 500, 502, 503 and 504 and transport failures are retried with a
+    jittered backoff of about 1s, 2s, 4s and 8s (at most 30s each). A numeric
+    ``Retry-After`` on a 429 or 503 is waited out in full up to 120s; a longer
+    one is not retried and its answer becomes the usual error.
+
+    Args:
+        max_retries (int): Retries after the first attempt; 0 disables them.
 
     Returns:
-        float: A factor between 0.8 and 1.2.
+        RetryPolicy: The rules passed to the wrapkit retry helpers.
     """
-    return random.uniform(0.8, 1.2)  # ruff: ignore[suspicious-non-cryptographic-random-usage] - jitter, not crypto
-
-
-def _retry_wait(attempt: int, status: int | None, retry_after: str | None) -> float:
-    """
-    Return how long to wait before retrying after failed attempt ``attempt``.
-
-    A numeric ``Retry-After`` header on a 429 or 503 answer wins (HTTP-date
-    values are not parsed and fall back to the backoff). Otherwise the wait is
-    exponential: about 1s, 2s, 4s, 8s for attempts 1 to 4, jittered. Either way
-    it is capped at ``_RETRY_MAX_WAIT`` seconds.
-
-    Args:
-        attempt (int): The attempt that just failed, starting at 1.
-        status (int | None): Its HTTP status, or ``None`` for a transport error.
-        retry_after (str | None): Its ``Retry-After`` header, if any.
-
-    Returns:
-        float: Seconds to wait.
-    """
-    if status in _RETRY_AFTER_STATUSES and retry_after:
-        try:
-            seconds = float(retry_after.strip())
-        except ValueError:
-            seconds = -1.0
-        if seconds >= 0:  # also False for NaN
-            return min(seconds, _RETRY_MAX_WAIT)
-    return min(_RETRY_BACKOFF * 2.0 ** (attempt - 1) * _jitter(), _RETRY_MAX_WAIT)
-
-
-def _log_retry(
-    path: str, wait: float, attempt: int, attempts: int, reason: str
-) -> None:
-    """
-    Log at WARNING that a request is about to be retried.
-
-    Only the endpoint path and a short reason (``HTTP 503`` or the exception
-    class name) are logged, never the URL or an exception message, so the key
-    (which travels in the URL) cannot leak through this line.
-
-    Args:
-        path (str): The request path below the base URL.
-        wait (float): Seconds until the retry.
-        attempt (int): The attempt about to be made, starting at 2.
-        attempts (int): Total attempts allowed.
-        reason (str): Why the previous attempt failed.
-    """
-    _log.warning(
-        "Retrying GET %s in %.1fs (attempt %d/%d): %s",
-        path,
-        wait,
-        attempt,
-        attempts,
-        reason,
-    )
-
-
-async def _asleep(seconds: float) -> None:
-    """
-    Wait without blocking the event loop (throttle and retry waits).
-
-    Args:
-        seconds (float): How long to wait.
-    """
-    await asyncio.sleep(seconds)
+    return RetryPolicy(max_retries=max_retries)
 
 
 def _decode(
@@ -1179,8 +1128,9 @@ class _CensusBase:
             ``None`` (or ``""``) disables the on-disk cache.
         cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
-        requests_per_second (float | None): Network-request throttle, or
-            ``None`` to disable it.
+        requests_per_second (float | None): Network requests per second, at
+            most :data:`RATE_LIMIT` (one per second); ``None`` means that
+            limit. Faster raises :class:`~wrapkit.http.RateLimitError`.
         max_retries (int): Retries of a transient failure; 0 disables them.
     """
 
@@ -1190,7 +1140,7 @@ class _CensusBase:
         cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
-        requests_per_second: float | None = 5.0,
+        requests_per_second: float | None = None,
         max_retries: int = _MAX_RETRIES,
     ) -> None:
         """
@@ -1203,8 +1153,8 @@ class _CensusBase:
                 (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
-            requests_per_second (float | None): Network-request throttle, or
-                ``None`` to disable it.
+            requests_per_second (float | None): Network requests per second,
+                at most :data:`RATE_LIMIT`; ``None`` for that limit.
             max_retries (int): Retries of a transient failure; 0 disables them.
 
         Raises:
@@ -1221,10 +1171,8 @@ class _CensusBase:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_ttl_seconds = cache_ttl_hours * 3600.0
         self.timeout = timeout
-        self._min_request_interval = (
-            1.0 / requests_per_second if requests_per_second else 0.0
-        )
-        self._last_request_monotonic = 0.0
+        self.requests_per_second = requests_per_second
+        self._retry = _retry_policy(max_retries)
 
     def __repr__(self) -> str:
         """
@@ -1469,14 +1417,19 @@ class CensusTrade(_CensusBase):
         cache_ttl_hours (float): How long a cached response stays fresh. Trade
             data are released monthly, so the 24-hour default is conservative.
         timeout (float): Per-request timeout in seconds.
-        requests_per_second (float | None): Client-side throttle for network
-            requests (cache hits are never throttled); ``None`` disables it.
+        requests_per_second (float | None): Network requests per second
+            (cache hits are never throttled). The Census Bureau publishes no
+            limit; this client allows at most one request per second
+            (:data:`RATE_LIMIT`), shared by every client in the process.
+            ``None`` means that rate; a slower rate is allowed, a faster one
+            raises :class:`~wrapkit.http.RateLimitError`.
         session (requests.Session | None): Optional pre-configured session, used
             as passed. When omitted a new one with the package User-Agent is made.
         max_retries (int): How often a transient failure (HTTP 429, 500, 502,
             503, 504, a connection error or a timeout) is retried, with
             exponential backoff (about 1s, 2s, 4s, 8s, jittered, capped at 30s;
-            a numeric ``Retry-After`` wins on 429/503). Other 4xx answers are
+            a numeric ``Retry-After`` on 429/503 is waited out in full up to
+            120s, and a longer one is not retried). Other 4xx answers are
             never retried. The retries are done by this client, so they also
             apply to a supplied ``session``; pass 0 if that session already
             retries on its own.
@@ -1491,7 +1444,7 @@ class CensusTrade(_CensusBase):
         cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
-        requests_per_second: float | None = 5.0,
+        requests_per_second: float | None = None,
         session: requests.Session | None = None,
         max_retries: int = _MAX_RETRIES,
     ) -> None:
@@ -1505,10 +1458,12 @@ class CensusTrade(_CensusBase):
                 (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
-            requests_per_second (float | None): Network-request throttle, or
-                ``None`` to disable it.
+            requests_per_second (float | None): Network requests per second,
+                at most :data:`RATE_LIMIT`; ``None`` for that limit.
             session (requests.Session | None): Optional HTTP session, used as-is.
             max_retries (int): Retries of a transient failure; 0 disables them.
+                A ``requests_per_second`` faster than :data:`RATE_LIMIT` raises
+                :class:`~wrapkit.http.RateLimitError` (from the throttle).
         """
         super().__init__(
             api_key,
@@ -1522,31 +1477,24 @@ class CensusTrade(_CensusBase):
             session = requests.Session()
             session.headers["User-Agent"] = _USER_AGENT
         self.session = session
+        # Gates every attempt; shares its budget with every client of the host.
+        self._throttle = Throttle(
+            requests_per_second, _log, limit=RATE_LIMIT, key=_HOST
+        )
 
     # ------------------------------------------------------------------ #
     # HTTP + cache
     # ------------------------------------------------------------------ #
-    def _throttle(self) -> None:
-        """Sleep just enough to respect the configured requests-per-second cap."""
-        if not self._min_request_interval:
-            return
-        wait = self._min_request_interval - (
-            time.monotonic() - self._last_request_monotonic
-        )
-        if wait > 0:
-            _log.debug("Throttling: sleeping %.3fs", wait)
-            time.sleep(wait)
-        self._last_request_monotonic = time.monotonic()
-
     def _get(self, path: str, params: Sequence[tuple[str, str]]) -> requests.Response:
         """
         GET a path, retrying transient failures, and return the last response.
 
-        Every attempt goes through the throttle. HTTP 429/500/502/503/504 and
+        Every attempt waits on the throttle. HTTP 429/500/502/503/504 and
         connection errors or timeouts are retried up to ``max_retries`` times
-        (see :func:`_retry_wait` for the waits), each retry logged at WARNING.
-        Once the retries are used up the last response is returned (and turned
-        into the usual error by ``_decode``) or the last transport error raised.
+        by :func:`wrapkit.http.get_with_retries` (see :func:`_retry_policy` for
+        the waits), each retry logged at WARNING with the path only. Once the
+        retries are used up the last response is returned (and turned into the
+        usual error by ``_decode``) or the last transport error raised.
 
         Args:
             path (str): Path below the base URL.
@@ -1558,41 +1506,22 @@ class CensusTrade(_CensusBase):
         Raises:
             RuntimeError: On a network failure that is not retried, or persists.
         """
-        attempts = self.max_retries + 1
-        attempt = 1
-        while True:
-            self._throttle()
-            _log.debug("GET %s %s", path, _loggable(params))
-            started = time.monotonic()
-            try:
-                resp = self.session.get(
-                    _BASE_URL + path, params=list(params), timeout=self.timeout
-                )
-            except requests.RequestException as exc:
-                if attempt >= attempts or not isinstance(exc, _RETRY_ERRORS):
-                    # requests puts the full URL, key included, in its messages.
-                    msg = _redact(
-                        f"Request to the Census API failed: {exc}", self.api_key
-                    )
-                    raise RuntimeError(msg) from None
-                reason = type(exc).__name__
-                wait = _retry_wait(attempt, None, None)
-            else:
-                _log.debug(
-                    "HTTP %s for %s in %.2fs",
-                    resp.status_code,
-                    path,
-                    time.monotonic() - started,
-                )
-                if attempt >= attempts or resp.status_code not in _RETRY_STATUSES:
-                    return resp
-                reason = f"HTTP {resp.status_code}"
-                wait = _retry_wait(
-                    attempt, resp.status_code, resp.headers.get("Retry-After")
-                )
-            attempt += 1
-            _log_retry(path, wait, attempt, attempts, reason)
-            time.sleep(wait)
+        _log.debug("GET %s %s", path, _loggable(params))
+        try:
+            return get_with_retries(
+                self.session,
+                _BASE_URL + path,
+                policy=self._retry,
+                throttle=self._throttle,
+                logger=_log,
+                label=path,
+                params=list(params),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            # requests puts the full URL, key included, in its messages.
+            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
+            raise RuntimeError(msg) from None
 
     def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
         """
@@ -1959,7 +1888,8 @@ class AsyncCensusTrade(_CensusBase):
     :meth:`variables` and :meth:`get_data`, with the same arguments (``tidy``
     and ``as_polars`` included) and the same rows. The yearly requests of one
     query run concurrently, at most ``max_concurrency`` at a time, while the
-    throttle still spaces network requests. The disk cache (directory, file
+    throttle still spaces network requests (one budget with the sync
+    client). The disk cache (directory, file
     format, key-free file names) is shared with the sync client, as are the
     User-Agent, the error handling and the log lines.
 
@@ -1987,8 +1917,8 @@ class AsyncCensusTrade(_CensusBase):
             ``None`` (or ``""``) disables the on-disk cache.
         cache_ttl_hours (float): How long a cached response stays fresh.
         timeout (float): Per-request timeout in seconds.
-        requests_per_second (float | None): Network-request throttle, or
-            ``None`` to disable it.
+        requests_per_second (float | None): As for :class:`CensusTrade`: at
+            most :data:`RATE_LIMIT`, ``None`` for that limit.
         client (httpx.AsyncClient | None): HTTP client to reuse; it is never
             closed by this object. By default one is created on first use and
             closed by :meth:`aclose`.
@@ -2003,7 +1933,7 @@ class AsyncCensusTrade(_CensusBase):
         cache_dir: str | Path | DefaultCacheDir | None = DEFAULT_CACHE_DIR,
         cache_ttl_hours: float = 24.0,
         timeout: float = 120.0,
-        requests_per_second: float | None = 5.0,
+        requests_per_second: float | None = None,
         client: httpx.AsyncClient | None = None,
         max_concurrency: int = _MAX_CONCURRENCY,
         max_retries: int = _MAX_RETRIES,
@@ -2018,14 +1948,16 @@ class AsyncCensusTrade(_CensusBase):
                 (or ``""``) to disable disk caching.
             cache_ttl_hours (float): Freshness window for cached responses.
             timeout (float): Per-request timeout in seconds.
-            requests_per_second (float | None): Network-request throttle, or
-                ``None`` to disable it.
+            requests_per_second (float | None): Network requests per second,
+                at most :data:`RATE_LIMIT`; ``None`` for that limit.
             client (httpx.AsyncClient | None): Optional HTTP client, used as-is.
             max_concurrency (int): Most requests in flight at once.
             max_retries (int): Retries of a transient failure; 0 disables them.
 
         Raises:
-            ValueError: If ``max_concurrency`` is below 1.
+            ValueError: If ``max_concurrency`` is below 1 (a
+                ``requests_per_second`` faster than :data:`RATE_LIMIT` raises
+                :class:`~wrapkit.http.RateLimitError`, a ``ValueError``).
         """
         super().__init__(
             api_key,
@@ -2042,8 +1974,10 @@ class AsyncCensusTrade(_CensusBase):
         # A caller-supplied client is never closed here; a lazily created one is.
         self._client = client
         self._owns_client = client is None
-        # Monotonic time of the next free request slot (see _throttle).
-        self._next_slot: float | None = None
+        # Gates every attempt; the same budget as the sync client's throttle.
+        self._throttle = AsyncThrottle(
+            requests_per_second, _log, limit=RATE_LIMIT, key=_HOST
+        )
 
     async def __aenter__(self) -> AsyncCensusTrade:  # ruff: ignore[non-self-return-type] - concrete class is fine
         """
@@ -2079,33 +2013,16 @@ class AsyncCensusTrade(_CensusBase):
     # ------------------------------------------------------------------ #
     # HTTP + cache
     # ------------------------------------------------------------------ #
-    async def _throttle(self) -> None:
-        """
-        Wait (without blocking the loop) to respect the requests-per-second cap.
-
-        Each request books the next free slot before it waits, so concurrent
-        requests queue up behind each other rather than all waiting the same
-        amount; the first request never waits.
-        """
-        if not self._min_request_interval:
-            return
-        now = time.monotonic()
-        slot = now if self._next_slot is None else max(now, self._next_slot)
-        self._next_slot = slot + self._min_request_interval
-        wait = slot - now
-        if wait > 0:
-            _log.debug("Throttling: sleeping %.3fs", wait)
-            await _asleep(wait)
-
     async def _get(
         self, path: str, params: Sequence[tuple[str, str]]
     ) -> httpx.Response:
         """
         GET a path, retrying transient failures, and return the last response.
 
-        The async twin of :meth:`CensusTrade._get`: the same retry policy and
-        log lines, waiting with ``asyncio.sleep``; every attempt goes through
-        the throttle.
+        The async twin of :meth:`CensusTrade._get`, over
+        :func:`wrapkit.http.aget_with_retries`: the same retry policy and log
+        lines, waiting with ``asyncio.sleep``; every attempt waits on the
+        throttle.
 
         Args:
             path (str): Path below the base URL.
@@ -2117,41 +2034,22 @@ class AsyncCensusTrade(_CensusBase):
         Raises:
             RuntimeError: On a network failure that is not retried, or persists.
         """
-        attempts = self.max_retries + 1
-        attempt = 1
-        while True:
-            await self._throttle()
-            _log.debug("GET %s %s", path, _loggable(params))
-            started = time.monotonic()
-            try:
-                resp = await self._http().get(
-                    _BASE_URL + path, params=list(params), timeout=self.timeout
-                )
-            except httpx.HTTPError as exc:
-                if attempt >= attempts or not isinstance(exc, _ASYNC_RETRY_ERRORS):
-                    # httpx may put the full URL, key included, in its messages.
-                    msg = _redact(
-                        f"Request to the Census API failed: {exc}", self.api_key
-                    )
-                    raise RuntimeError(msg) from None
-                reason = type(exc).__name__
-                wait = _retry_wait(attempt, None, None)
-            else:
-                _log.debug(
-                    "HTTP %s for %s in %.2fs",
-                    resp.status_code,
-                    path,
-                    time.monotonic() - started,
-                )
-                if attempt >= attempts or resp.status_code not in _RETRY_STATUSES:
-                    return resp
-                reason = f"HTTP {resp.status_code}"
-                wait = _retry_wait(
-                    attempt, resp.status_code, resp.headers.get("Retry-After")
-                )
-            attempt += 1
-            _log_retry(path, wait, attempt, attempts, reason)
-            await _asleep(wait)
+        _log.debug("GET %s %s", path, _loggable(params))
+        try:
+            return await aget_with_retries(
+                self._http(),
+                _BASE_URL + path,
+                policy=self._retry,
+                throttle=self._throttle,
+                logger=_log,
+                label=path,
+                params=list(params),
+                timeout=self.timeout,
+            )
+        except httpx.HTTPError as exc:
+            # httpx may put the full URL, key included, in its messages.
+            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
+            raise RuntimeError(msg) from None
 
     async def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
         """

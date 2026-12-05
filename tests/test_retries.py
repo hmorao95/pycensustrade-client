@@ -2,8 +2,9 @@
 
 No network: the sync client gets a fake session that plays back a script of
 answers (statuses or exceptions), the async client an ``httpx.MockTransport``
-doing the same. Sleeps are patched out and recorded, and the jitter is pinned
-to 1.0, so the waits can be asserted exactly. The disk cache is either off or
+doing the same. Sleeps are patched out and recorded, and wrapkit's jitter is
+pinned to 1.0, so the waits can be asserted exactly. The request-limit tests at
+the end keep the real limit (the ``provider_limit`` fixture). The disk cache is either off or
 in ``tmp_path``, never the home directory.
 """
 
@@ -18,8 +19,9 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 import requests
+import wrapkit.http
 
-from census_trade import AsyncCensusTrade, CensusTrade, core
+from census_trade import AsyncCensusTrade, CensusTrade, RateLimitError, core
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -65,15 +67,16 @@ class _ScriptedSession:
 def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record sync and async sleeps instead of sleeping; pin the jitter to 1."""
     waits: list[float] = []
+    real_sleep = asyncio.sleep
 
     async def asleep(seconds: float) -> None:
         """Record an async wait instead of waiting."""
         waits.append(seconds)
-        await asyncio.sleep(0)
+        await real_sleep(0)
 
     monkeypatch.setattr(time, "sleep", waits.append)
-    monkeypatch.setattr(core, "_asleep", asleep)
-    monkeypatch.setattr(core, "_jitter", lambda: 1.0)
+    monkeypatch.setattr(asyncio, "sleep", asleep)
+    monkeypatch.setattr(wrapkit.http, "_jitter", lambda: 1.0)
     return waits
 
 
@@ -169,18 +172,28 @@ def test_exhausted_retries_raise_the_original_error(slept: list[float]) -> None:
         (429, "7", 7.0),
         (503, "2.5", 2.5),
         (429, "0", 0.0),
-        (429, "120", 30.0),  # capped
+        (429, "120", 120.0),  # waited out in full up to 120s
         (429, "Wed, 21 Oct 2026 07:28:00 GMT", 1.0),  # HTTP-date: backoff instead
         (429, "nan", 1.0),
         (500, "7", 1.0),  # only honoured on 429/503
     ],
 )
 def test_retry_after(slept: list[float], status: int, header: str, wait: float) -> None:
-    """A numeric Retry-After on 429/503 sets the wait, capped at 30s."""
+    """A numeric Retry-After on 429/503 sets the wait, honoured in full."""
     ct, session = _sync((status, header))
     ct.get_data("imports/hs", start="2024-01")
     assert session.calls == 2
     assert slept == [wait]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_long_retry_after_is_not_retried(slept: list[float], status: int) -> None:
+    """A Retry-After over 120s is not cut short: no retry, the usual error."""
+    ct, session = _sync((status, "121"))
+    with pytest.raises(RuntimeError, match=rf"HTTP {status}"):
+        ct.get_data("imports/hs", start="2024-01")
+    assert session.calls == 1
+    assert slept == []
 
 
 def test_max_retries_zero_disables_retries(slept: list[float]) -> None:
@@ -297,20 +310,23 @@ def test_every_attempt_is_throttled(
     slept: list[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each retry goes through the throttle, not just the first attempt."""
-    ct, session = _sync(503, 503, requests_per_second=5.0)
+    ct, session = _sync(503, 503, requests_per_second=0.5)
     throttled: list[int] = []
-    monkeypatch.setattr(ct, "_throttle", lambda: throttled.append(session.calls))
+    monkeypatch.setattr(ct._throttle, "wait", lambda: throttled.append(session.calls))
     ct.get_data("imports/hs", start="2024-01")
     assert throttled == [0, 1, 2]
 
 
 def test_retry_wait_backoff_and_jitter() -> None:
     """Unpatched: about 1, 2, 4, 8s (within the jitter), capped at 30s."""
+    policy = core._retry_policy(4)
+    assert policy.max_retries == 4
+    assert policy.statuses == frozenset({429, 500, 502, 503, 504})
     for attempt, base in enumerate([1.0, 2.0, 4.0, 8.0, 16.0], start=1):
-        wait = core._retry_wait(attempt, None, None)
+        wait = policy.wait(attempt)
         assert 0.8 * base <= wait <= 1.2 * base
-    assert core._retry_wait(10, 503, None) == pytest.approx(30.0)
-    assert core._retry_wait(1, 503, " 3 ") == pytest.approx(3.0)
+    assert policy.wait(10, 503, None) == pytest.approx(30.0)
+    assert policy.wait(1, 503, " 3 ") == pytest.approx(3.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -345,10 +361,19 @@ def test_async_exhausted_retries_raise_the_original_error(slept: list[float]) ->
 
 
 def test_async_retry_after(slept: list[float]) -> None:
-    """The async client honours a numeric Retry-After, capped."""
-    ct, _ = _async((429, "4"), (503, "300"))
+    """The async client honours a numeric Retry-After in full up to 120s."""
+    ct, _ = _async((429, "4"), (503, "120"))
     _fetch_async(ct)
-    assert slept == [4.0, 30.0]
+    assert slept == [4.0, 120.0]
+
+
+def test_async_long_retry_after_is_not_retried(slept: list[float]) -> None:
+    """An async Retry-After over 120s ends the retries with the usual error."""
+    ct, seen = _async((503, "300"))
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        _fetch_async(ct)
+    assert len(seen) == 1
+    assert slept == []
 
 
 def test_async_max_retries_zero(slept: list[float]) -> None:
@@ -393,7 +418,7 @@ def test_async_every_attempt_is_throttled(
     slept: list[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each async retry goes through the throttle."""
-    ct, seen = _async(503, requests_per_second=5.0)
+    ct, seen = _async(503, requests_per_second=0.5)
     throttled: list[int] = []
 
     async def throttle() -> None:
@@ -401,7 +426,7 @@ def test_async_every_attempt_is_throttled(
         throttled.append(len(seen))
         await asyncio.sleep(0)
 
-    monkeypatch.setattr(ct, "_throttle", throttle)
+    monkeypatch.setattr(ct._throttle, "await_turn", throttle)
     _fetch_async(ct)
     assert throttled == [0, 1]
 
@@ -416,3 +441,96 @@ def test_async_only_the_successful_answer_is_cached(
     files = list(cache.iterdir())
     assert len(files) == 1
     assert json.loads(files[0].read_text("utf-8")) == _ROWS
+
+
+# --------------------------------------------------------------------------- #
+# Request limit (the real one: these tests request ``provider_limit``)
+# --------------------------------------------------------------------------- #
+def test_rate_limit_constant(provider_limit: object) -> None:
+    """One request per second, stated as the client's own choice."""
+    assert core.RATE_LIMIT.requests_per_second == pytest.approx(1.0)
+    assert core.RATE_LIMIT.interval == pytest.approx(1.0)
+    assert core.RATE_LIMIT.per_day is None
+    assert "no published limit" in core.RATE_LIMIT.source
+    assert "read 2026-12-05" in core.RATE_LIMIT.source
+
+
+@pytest.mark.parametrize("rate", [None, 0, 1.0])
+def test_default_rate_is_the_limit(provider_limit: object, rate: float | None) -> None:
+    """None, 0 and the limit's own rate all give one request per second."""
+    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=rate)
+    act = AsyncCensusTrade(api_key=_KEY, cache_dir="", requests_per_second=rate)
+    assert ct._throttle.interval == pytest.approx(1.0)
+    assert act._throttle.interval == pytest.approx(1.0)
+
+
+def test_slower_rate_is_allowed(provider_limit: object) -> None:
+    """A slower rate than the limit is kept."""
+    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=0.25)
+    assert ct._throttle.interval == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("client", [CensusTrade, AsyncCensusTrade])
+def test_faster_rate_raises(
+    provider_limit: object, client: type[CensusTrade | AsyncCensusTrade]
+) -> None:
+    """Asking for more than one request per second fails at construction."""
+    with pytest.raises(RateLimitError, match="exceeds the provider's limit"):
+        client(api_key=_KEY, cache_dir="", requests_per_second=5.0)
+
+
+def test_sync_and_async_share_one_budget(provider_limit: object) -> None:
+    """Every client of api.census.gov draws on the same request history."""
+    one = CensusTrade(api_key=_KEY, cache_dir="")
+    two = CensusTrade(api_key=_KEY, cache_dir="")
+    act = AsyncCensusTrade(api_key=_KEY, cache_dir="")
+    assert one._throttle._state is two._throttle._state is act._throttle._state
+
+
+def test_sync_paging_and_retries_wait(
+    provider_limit: object, slept: list[float], tmp_path: Path
+) -> None:
+    """Each yearly request and each retry waits a second; cache hits do not."""
+    ct, session = _sync(503, cache_dir=tmp_path / "cache")
+    ct.get_data("imports/hs", start="2023-01", end="2024-12")
+    assert session.calls == 3  # 2023 (503, then 200) and 2024
+    # Retry backoff 1.0, then a throttle wait before each later attempt.
+    assert slept == pytest.approx([1.0, 1.0, 1.0], abs=0.1)
+    slept.clear()
+    ct.get_data("imports/hs", start="2023-01", end="2024-12")  # cache hits
+    assert session.calls == 3
+    assert slept == []
+
+
+def test_async_paging_and_retries_wait(
+    provider_limit: object, slept: list[float]
+) -> None:
+    """Async yearly requests and retries queue behind the same one-second gap."""
+    ct, seen = _async(503)
+    asyncio.run(_years_async(ct))
+    assert len(seen) == 3
+    assert len(slept) == 3
+    assert sorted(slept) == pytest.approx([1.0, 1.0, 1.0], abs=0.1)
+
+
+def test_sync_waits_behind_async(provider_limit: object, slept: list[float]) -> None:
+    """A sync request right after an async one waits for the shared gap."""
+    act, _ = _async()
+    _fetch_async(act)
+    ct, _ = _sync()
+    ct.get_data("imports/hs", start="2024-01")
+    assert slept == pytest.approx([1.0], abs=0.1)
+
+
+async def _years_async(ct: AsyncCensusTrade) -> object:
+    """
+    Fetch two years with an async client and close it.
+
+    Args:
+        ct (AsyncCensusTrade): The client.
+
+    Returns:
+        object: The rows.
+    """
+    async with ct:
+        return await ct.get_data("imports/hs", start="2023-01", end="2024-12")

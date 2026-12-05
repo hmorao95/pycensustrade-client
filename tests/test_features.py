@@ -554,15 +554,16 @@ def test_async_concurrency_limit() -> None:
 
 
 def test_async_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Concurrent requests queue behind the throttle."""
+    """Concurrent requests queue behind the throttle, one at a time."""
     waits: list[float] = []
+    real_sleep = asyncio.sleep
 
     async def record(seconds: float) -> None:
         """Record a wait."""
         waits.append(seconds)
-        await asyncio.sleep(0)
+        await real_sleep(0)
 
-    monkeypatch.setattr(core, "_asleep", record)
+    monkeypatch.setattr(asyncio, "sleep", record)
 
     async def main() -> None:
         """Fetch three years at one request per second."""
@@ -570,7 +571,9 @@ def test_async_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
             await ct.get_data("imports/hs", start="2022-01", end="2024-12")
 
     run(main())
-    assert sorted(waits) == pytest.approx([1.0, 2.0], abs=0.25)
+    # The sleeps are recorded, not slept, so each later request waits a full
+    # second behind the one admitted before it.
+    assert waits == pytest.approx([1.0, 1.0], abs=0.25)
 
 
 def test_async_rejects_bad_concurrency() -> None:

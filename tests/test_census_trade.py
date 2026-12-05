@@ -399,17 +399,18 @@ def test_cache_serves_repeat_calls(tmp_path: Path) -> None:
     assert len(session.calls) == 2
 
 
-def test_throttle_sleeps_between_requests(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The throttle waits for the shortfall, and is a no-op when disabled."""
+def test_throttle_sleeps_between_requests(
+    monkeypatch: pytest.MonkeyPatch, provider_limit: object
+) -> None:
+    """The throttle waits for the shortfall; None does not turn it off."""
     slept: list[float] = []
     monkeypatch.setattr(time, "sleep", slept.append)
-    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=1.0)
-    ct._last_request_monotonic = time.monotonic()
-    ct._throttle()
-    assert slept
-    assert 0 < slept[0] <= 1.0
-    CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=None)._throttle()
+    ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=None)
+    ct._throttle.wait()
+    assert slept == []  # the first request never waits
+    ct._throttle.wait()
     assert len(slept) == 1
+    assert 0 < slept[0] <= 1.0
 
 
 def test_default_cache_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -722,9 +723,9 @@ def test_throttle_sleep_is_logged(
     """A throttle wait is reported at DEBUG."""
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     ct = CensusTrade(api_key=_KEY, cache_dir="", requests_per_second=1.0)
-    ct._last_request_monotonic = time.monotonic()
+    ct._throttle.wait()
     with caplog.at_level(logging.DEBUG, logger="census_trade"):
-        ct._throttle()
+        ct._throttle.wait()
     assert "Throttling: sleeping" in caplog.text
 
 

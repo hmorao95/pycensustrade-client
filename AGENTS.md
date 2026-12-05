@@ -27,8 +27,12 @@ pinned by git tag in `pyproject.toml`: the package logger and key redaction
 filter, CLI logging and the `main()` runner, the `DEFAULT_CACHE_DIR` sentinel,
 cache file names and the disk cache, polars conversion, the CSV/Parquet/JSON
 writers and the Fire helpers. Fix shared bugs there, release a tag, then bump
-the pin here. The wrapper keeps its own retry loop and both throttles (the
-tests patch `_jitter`, `_asleep` and the throttle state), `_redact`, the tidy
+the pin here. The request limit (`RATE_LIMIT`, one request per second, a
+client choice: the Census Bureau publishes none), the throttles
+(`Throttle`/`AsyncThrottle` keyed on `api.census.gov`, so sync and async share
+one budget) and the retries (`get_with_retries`/`aget_with_retries`) come from
+`wrapkit.http` too; `tests/conftest.py` lifts the limit for tests that do not
+request the `provider_limit` fixture. The wrapper keeps `_redact`, the tidy
 reshaping (its `variable` column and sort order), the incremental helpers
 (their own key, NaN and CSV-reading rules), `to_excel` (default sheet name)
 and the code parser `_code_text` (it keeps codes as raw text).
@@ -98,7 +102,9 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
   `EM`). User-facing messages are fine.
 - **HTTP**: every request goes through the single `CensusTrade._request` choke
   point (`AsyncCensusTrade._request` for the async client), which handles
-  caching, throttling, HTTP 204 (no rows) and error responses through the
+  caching, throttling (every attempt waits on the client's throttle; never
+  add a request that bypasses it, and never raise the rate above
+  `RATE_LIMIT`), HTTP 204 (no rows) and error responses through the
   shared `_disk_cache` / `_decode` helpers. Tests stub `session.get` (an
   `httpx.MockTransport` client for async); never hit the network in tests.
 - **Secrets**: the API key is never logged, written to a file, or included in a

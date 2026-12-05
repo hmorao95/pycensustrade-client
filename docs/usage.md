@@ -111,7 +111,8 @@ delta = ct.new_observations(
 same `endpoints`, `variables` and `get_data`, over
 [httpx](https://www.python-httpx.org/). The yearly requests of one query run
 concurrently, at most `max_concurrency` (default 4) at a time, behind the same
-throttle; the disk cache is shared with the sync client.
+throttle (one request per second, shared with the sync client; see
+"Request limits" below); the disk cache is shared with the sync client.
 
 ```python
 import asyncio
@@ -134,7 +135,8 @@ coffee = asyncio.run(main())
 Both clients retry transient failures: HTTP 429, 500, 502, 503 and 504,
 connection errors and timeouts. They wait about 1s, 2s, 4s and 8s between
 attempts (jittered by up to 20%, at most 30s each), or the number of seconds in a
-`Retry-After` header on a 429 or 503 (also capped at 30s), for up to five
+`Retry-After` header on a 429 or 503 (waited out in full up to 120s; a
+longer one is not retried and its answer becomes the error), for up to five
 attempts in all. Other 4xx answers (a bad query, a bad key) fail at once. When
 the retries run out, the usual `RuntimeError` is raised. Only successful answers
 are cached, and every attempt goes through the throttle. Each retry is logged at
@@ -152,6 +154,31 @@ retries on its own.
 ```python
 ct = CensusTrade(max_retries=2)  # three attempts at most
 ```
+
+## Request limits
+
+The Census Bureau publishes no request rate for its data API. Its
+[query limits page](https://www.census.gov/data/developers/guidance/api-user-guide.Query_Limits.html)
+(read 5 December 2026) names only the 50 variables per query and the key that
+every data query needs. This client allows at most one request per second, its
+own choice, defined as `census_trade.RATE_LIMIT`.
+
+Both clients space network requests at least one second apart: yearly chunks,
+async requests in flight, metadata calls and every retry all wait their turn.
+Cache hits do not wait. All clients in one Python process, sync and async,
+share that budget. There is no daily quota, so `QuotaExhausted` is never
+raised.
+
+`requests_per_second` can only slow the client down. `None` (the default) and
+`0` mean one per second; asking for more raises `RateLimitError`:
+
+```python
+ct = CensusTrade(requests_per_second=0.5)  # one request every 2 s
+CensusTrade(requests_per_second=5)  # RateLimitError
+```
+
+Separate processes are not coordinated: two scripts running at once each send
+up to one request per second.
 
 ## Caching
 
