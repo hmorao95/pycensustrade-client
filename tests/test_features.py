@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import sys
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 import fire
 import httpx
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
     from pathlib import Path
 
-T = TypeVar("T")
 
 _KEY = "SECRET-FEATURE-KEY-456"
 
@@ -175,7 +174,7 @@ def _async(
     )
 
 
-def run(coro: Coroutine[object, object, T]) -> T:
+def run[T](coro: Coroutine[object, object, T]) -> T:
     """Run a coroutine to completion."""
     return asyncio.run(coro)
 

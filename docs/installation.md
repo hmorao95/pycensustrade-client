@@ -1,6 +1,6 @@
 # Installation
 
-Requires Python 3.10 or newer.
+Requires Python 3.12 or newer.
 
 Clone the repository and install it with [uv](https://docs.astral.sh/uv/):
 

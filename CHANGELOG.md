@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- **Breaking:** Python 3.12 is now the minimum supported version (3.10
+  reached end of life in October 2026); 3.10 and 3.11 users keep 0.3.3, the
+  last release that supports them.
+- Lock refreshed; soupsieve 4.x (security fixes).
+- The author e-mail in `pyproject.toml` and `CITATION.cff` is now the GitHub
+  no-reply address.
 - README: the "License" section becomes "Data and terms". It says the MIT
   License covers the code only, adds the notice the Census Bureau's API terms
   require ("This product uses the Census Bureau Data API but is not endorsed or
