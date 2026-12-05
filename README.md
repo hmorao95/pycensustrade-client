@@ -11,6 +11,8 @@
 
 A small Python wrapper around the U.S. Census Bureau
 [international trade API](https://www.census.gov/data/developers/data-sets/international-trade.html).
+This product uses the Census Bureau Data API but is not endorsed or certified by
+the Census Bureau (see [Data and terms](#data-and-terms)).
 
 The Census publishes monthly U.S. merchandise trade by commodity, partner
 country and mode of transport. For imports it reports, for each flow:
@@ -361,7 +363,31 @@ If you use this package, please cite it (see [CITATION.cff](CITATION.cff)):
 
 > Morão, H. (2026). *census-trade-api* (version 0.3.3). https://github.com/hmorao95/census-trade-api
 
-## License
+## Data and terms
 
-MIT. The trade statistics are published by the U.S. Census Bureau. This project
-is not affiliated with or endorsed by the Census Bureau.
+The MIT License covers this code only, not the data.
+
+Data: U.S. Census Bureau, International Trade API (<https://api.census.gov>).
+This product uses the Census Bureau Data API but is not endorsed or certified by
+the Census Bureau.
+
+Use of the API falls under the Census Bureau's
+[API terms of service](https://www.census.gov/data/developers/about/terms-of-service.html)
+(revised 14 April 2026, read 5 December 2026):
+
+- the notice above must appear prominently in any application that uses the API;
+- the Census Bureau name may identify the source of the data, but may not imply
+  endorsement of a product, service or entity;
+- data may not be modified or misrepresented while the Census Bureau is named
+  as the source;
+- data may not be published in a way that identifies an individual person,
+  household or business;
+- the Census Bureau may limit or block use of the API.
+
+The terms state no licence or copyright for the data. Cite the data in the
+Census Bureau's [format](https://www.census.gov/about/policies/citation.html):
+
+> U.S. Census Bureau, "<dataset title>", <vintage>, <API base URL>, accessed on
+> <date>.
+
+This project is not affiliated with the Census Bureau.

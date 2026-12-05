@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- README: the "License" section becomes "Data and terms". It says the MIT
+  License covers the code only, adds the notice the Census Bureau's API terms
+  require ("This product uses the Census Bureau Data API but is not endorsed or
+  certified by the Census Bureau."), also near the top of the README and the
+  docs home page, and lists the terms' conditions and the citation format.
 - Both clients now send at most one request per second, a hard ceiling. The
   Census Bureau publishes no request rate; this is the client's own choice,
   stated as `census_trade.RATE_LIMIT` and in the new README section "Request

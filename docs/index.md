@@ -2,6 +2,8 @@
 
 A small, typed Python wrapper around the U.S. Census Bureau
 [international trade API](https://www.census.gov/data/developers/data-sets/international-trade.html).
+This product uses the Census Bureau Data API but is not endorsed or certified by
+the Census Bureau.
 
 The Census publishes monthly U.S. merchandise trade by commodity, partner
 country and mode of transport. For imports it reports, for each flow, the
@@ -36,6 +38,14 @@ coffee = ct.get_data(
 )
 coffee = add_freight_metrics(coffee)
 ```
+
+## Data and terms
+
+The MIT License covers this code only, not the data. The data come from the U.S.
+Census Bureau under its
+[API terms of service](https://www.census.gov/data/developers/about/terms-of-service.html);
+see the README section "Data and terms" for the conditions and the citation
+format.
 
 ```{toctree}
 :maxdepth: 2
