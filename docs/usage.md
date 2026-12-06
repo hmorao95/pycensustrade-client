@@ -63,7 +63,7 @@ long = ct.get_data(
 ## Polars
 
 `as_polars=True` returns a `polars.DataFrame` (tidy or not). polars is an
-optional extra: `pip install "census-trade-api[polars]"`.
+optional extra: `pip install "census-trade-client[polars]"`.
 
 ## Export and incremental updates
 

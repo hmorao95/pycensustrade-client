@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- Renamed to `census-trade-client` (was `census-trade-api`): the PyPI distribution and the repository (and the console command, where it carried the old name). The import package is unchanged.
+- Published to PyPI as `census-trade-client`; wrapkit now comes from PyPI
+  (`wrapkit>=0.4,<0.5`).
 - **Breaking:** Python 3.12 is now the minimum supported version (3.10
   reached end of life in October 2026); 3.10 and 3.11 users keep 0.3.3, the
   last release that supports them.
@@ -275,11 +278,11 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   logged, written to disk or used in a cache filename, and it is removed from
   every error message, since the Census API carries it in the request URL.
 
-[Unreleased]: https://github.com/hmorao95/census-trade-api/compare/v0.3.3...HEAD
-[0.3.3]: https://github.com/hmorao95/census-trade-api/compare/v0.3.2...v0.3.3
-[0.3.2]: https://github.com/hmorao95/census-trade-api/compare/v0.3.1...v0.3.2
-[0.3.1]: https://github.com/hmorao95/census-trade-api/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/hmorao95/census-trade-api/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/hmorao95/census-trade-api/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/hmorao95/census-trade-api/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/hmorao95/census-trade-api/releases/tag/v0.1.0
+[Unreleased]: https://github.com/hmorao95/census-trade-client/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/hmorao95/census-trade-client/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/hmorao95/census-trade-client/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/hmorao95/census-trade-client/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/hmorao95/census-trade-client/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/hmorao95/census-trade-client/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/hmorao95/census-trade-client/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/hmorao95/census-trade-client/releases/tag/v0.1.0

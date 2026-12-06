@@ -5,7 +5,7 @@ may find it useful too.
 
 ## What this is
 
-`census-trade-api` is a small, typed Python wrapper around the U.S. Census
+`census-trade-client` is a small, typed Python wrapper around the U.S. Census
 Bureau international trade timeseries API. It authenticates with an API key,
 lists the trade endpoints and their variables, and pulls monthly imports and
 exports into tidy pandas DataFrames (yearly request chunks, numeric conversion,
@@ -123,6 +123,14 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
   be added to `[tool.deptry.per_rule_ignores] DEP002`, since it is not imported
   directly.
 
+## Citation and data terms
+
+Keep `CITATION.cff` and the README citation in step with each release (the
+author e-mail is the GitHub no-reply address), and keep the README "Data and
+terms" section true: the MIT License covers the code only, the Census Bureau's
+API terms and non-endorsement notice are stated, and nothing that the Census
+Bureau's terms forbid redistributing is committed or shipped in the package.
+
 ## Git and releases
 
 - Work on a branch (`feature/…`, `fix/…`, `chore/…`), open a PR, and squash-merge
@@ -135,7 +143,9 @@ wrong for a case, add a narrowly-scoped ignore with a comment explaining why.
      citation line, and **`uv.lock`** (`uv lock`);
   3. commit, push, wait for CI;
   4. `git tag -a vX.Y.Z` and `gh release create vX.Y.Z`.
-- Publishing is manual: a published GitHub release no longer publishes to PyPI
-  (the package is not on PyPI yet). Run the Publish workflow
-  (`.github/workflows/publish.yml`: uv build + `uv publish` via PyPI Trusted
-  Publishing, no token) by hand once a Trusted Publisher exists.
+- Publishing: a published GitHub release runs
+  `.github/workflows/publish.yml` (`uv build` + `uv publish` via PyPI Trusted
+  Publishing, no token), after checking that the tag, `pyproject.toml` and
+  `CITATION.cff` versions agree. It can also be run by hand. The PyPI
+  distribution is `census-trade-client`; wrapkit comes from PyPI. A Trusted Publisher and the
+  `pypi` environment must exist before the first release.

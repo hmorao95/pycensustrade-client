@@ -125,7 +125,7 @@ _BASE_URL = "https://api.census.gov/data/timeseries/intltrade/"
 _ENV_KEY = "CENSUS_API_KEY"
 
 # Sent with every request from a session this package creates.
-_USER_AGENT = "census-trade-api (+https://github.com/hmorao95/census-trade-api)"
+_USER_AGENT = "census-trade-client (+https://github.com/hmorao95/census-trade-client)"
 
 # The supported endpoints: the predicate that holds the classification code, and
 # a one-line description. The commodity convenience argument of get_data maps to
@@ -191,7 +191,7 @@ _TIDY_DIMS = (
 )
 
 # Distribution name, for the hint when the optional polars extra is missing.
-_DIST_NAME = "census-trade-api"
+_DIST_NAME = "census-trade-client"
 
 # Concurrent requests an AsyncCensusTrade makes by default.
 _MAX_CONCURRENCY = 4

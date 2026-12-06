@@ -1,13 +1,14 @@
-# census-trade-api
+# census-trade-client
 
-[![CI](https://github.com/hmorao95/census-trade-api/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/census-trade-api/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/census-trade-client.svg)](https://pypi.org/project/census-trade-client/)
+[![CI](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](https://img.shields.io/badge/mypy-checked-2a6db2.svg)](https://mypy-lang.org/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
-[![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange.svg)](CHANGELOG.md)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange.svg)](https://keepachangelog.com)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
 A small Python wrapper around the U.S. Census Bureau
 [international trade API](https://www.census.gov/data/developers/data-sets/international-trade.html).
@@ -52,13 +53,12 @@ message and from `urllib3`'s debug request logs. It is never written to disk.
 ## Installation
 
 ```bash
-git clone https://github.com/hmorao95/census-trade-api.git
-cd census-trade-api
-uv sync
+uv add census-trade-client      # in a uv project
+pip install census-trade-client  # or with pip
 ```
 
-For `as_polars=True`, add the optional extra: `pip install "census-trade-api[polars]"`
-(or `uv sync --extra polars`).
+For `as_polars=True`, add the optional extra: `uv add "census-trade-client[polars]"` or
+`pip install "census-trade-client[polars]"`.
 
 Set your key for the session.
 
@@ -142,7 +142,7 @@ long = ct.get_data(
 ### Polars
 
 `as_polars=True` returns a `polars.DataFrame` (tidy or not). polars is an
-optional extra: `pip install "census-trade-api[polars]"`.
+optional extra: `pip install "census-trade-client[polars]"`.
 
 ### Incremental updates
 
@@ -317,7 +317,7 @@ deployed.
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for the quality gate (ruff, codespell, deptry,
+See `AGENTS.md` for the quality gate (ruff, codespell, deptry,
 interrogate, strict mypy, pytest and the docs build), which CI runs on every push. The tests use
 a fake HTTP session and never call the API.
 
@@ -326,9 +326,9 @@ it if needed). Python 3.12 is the minimum supported version.
 
 ## Citation
 
-If you use this package, please cite it (see [CITATION.cff](CITATION.cff)):
+If you use this package, please cite it (see `CITATION.cff`):
 
-> Morão, H. (2026). *census-trade-api* (version 0.4.0). https://github.com/hmorao95/census-trade-api
+> Morão, H. (2026). *census-trade-client* (version 0.4.0). https://github.com/hmorao95/census-trade-client
 
 ## Data and terms
 

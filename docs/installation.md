@@ -2,15 +2,14 @@
 
 Requires Python 3.12 or newer.
 
-Clone the repository and install it with [uv](https://docs.astral.sh/uv/):
+Install from PyPI with [uv](https://docs.astral.sh/uv/) or pip:
 
 ```bash
-git clone https://github.com/hmorao95/census-trade-api.git
-cd census-trade-api
-uv sync
+uv add census-trade-client      # in a uv project
+pip install census-trade-client  # or with pip
 ```
 
-For `as_polars=True`, add the optional extra: `pip install "census-trade-api[polars]"`
+For `as_polars=True`, add the optional extra: `pip install "census-trade-client[polars]"`
 (or `uv sync --extra polars`).
 
 ## API key
