@@ -42,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   retry helpers in place of their own copies; the retry log lines are
   unchanged.
 
+- Contributor tooling: `CLAUDE.md` now only points to `AGENTS.md`, which gains
+  guidance on writing for human readers and on code review. New pre-commit
+  hooks check `pyproject.toml`, the `uv.lock` sync and the workflows; every
+  hook is pinned to a commit SHA. Added `.gitattributes` (LF line endings),
+  `.editorconfig` and a pull request template.
+
 ### Removed
 
 - **Breaking:** the on-disk response cache is gone. `CensusTrade` and
@@ -58,6 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 - wrapkit v0.2.10 (pinned before v0.3.0): a cached answer whose file time is
   ahead of the clock is now fetched again instead of being served as fresh.
+
+### Security
+
+- The GitHub Actions workflows pin every action to a commit SHA, check out
+  without persisting the token, and grant only read access except where a job
+  needs more (PyPI publishing). Dependabot waits seven days before proposing a
+  new release.
 
 ## [0.3.3] - 2026-11-18
 
