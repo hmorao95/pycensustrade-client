@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 - Renamed to `census-trade-client` (was `census-trade-api`): the PyPI distribution and the repository (and the console command, where it carried the old name). The import package is unchanged.
 - Published to PyPI as `census-trade-client`; wrapkit now comes from PyPI
-  (`wrapkit>=0.4,<0.5`).
+  (`wrapkit>=0.5,<0.6`).
 - **Breaking:** Python 3.12 is now the minimum supported version (3.10
   reached end of life in October 2026); 3.10 and 3.11 users keep 0.3.3, the
   last release that supports them.
@@ -71,6 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   without persisting the token, and grant only read access except where a job
   needs more (PyPI publishing). Dependabot waits seven days before proposing a
   new release.
+- `CensusTrade.to_excel` stored text that starts with `=` as a live Excel
+  formula, so a value from the API such as `=HYPERLINK(...)` would run when the
+  workbook was opened. Such text, in cells and headers, is now stored as text.
+  The workbook is written with openpyxl; the sheet name (`Sheet1`), the missing
+  index and the `ValueError` for a non-Excel suffix such as `.xls` are as
+  before.
+- wrapkit is now required at `>=0.5,<0.6` (was `>=0.4,<0.5`), for the fixes
+  in its 0.4.1 release: the CLI's console and `--log-file` handlers mask keys
+  in records from child loggers of `census_trade` too, and an unexpected error
+  in a CLI command prints its traceback with the key masked and exits with
+  code 1, where Python's own handler printed it unmasked.
 
 ## [0.3.3] - 2026-11-18
 

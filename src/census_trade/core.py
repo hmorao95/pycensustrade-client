@@ -177,6 +177,10 @@ _HS_EXPORT_EXTRA = ("QTY_1_MO", "UNIT_QY1")
 # Numeric fields end in one of these suffixes (monthly and year-to-date values).
 _NUMERIC_SUFFIXES = ("_MO", "_YR")
 
+# The file suffixes CensusTrade.to_excel writes (with openpyxl); pandas has no
+# writer for the others, so they raise as they did before.
+_EXCEL_SUFFIXES = frozenset({"xlsx", "xlsm"})
+
 # The standard dimension columns of the tidy (``tidy=True``) frame, after
 # ``date``; columns a query adds (such as a DISTRICT predicate) follow them,
 # then ``variable``, ``value`` and ``unit``.
@@ -1020,6 +1024,40 @@ def _upsert(existing: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
     return combined.sort_values(order, kind="stable").reset_index(drop=True)
 
 
+def _write_excel(frame: pd.DataFrame, path: Path) -> None:
+    """
+    Write ``frame`` to an Excel workbook, keeping formula-like text as text.
+
+    The data comes from a third-party API, and openpyxl stores any string that
+    starts with ``=`` as a live formula, so a value such as ``=HYPERLINK(...)``
+    would run when the file is opened. The engine is fixed to openpyxl and
+    every cell it marked as a formula, header included, is turned back into
+    the text it came from. The sheet keeps pandas' default name (``Sheet1``)
+    and no index, as before.
+
+    Args:
+        frame (pd.DataFrame): The data.
+        path (Path): The destination ``.xlsx`` (or ``.xlsm``) file.
+
+    Raises:
+        ValueError: If the file name does not end in ``.xlsx`` or ``.xlsm``,
+            the message pandas gives when it has no Excel engine for a suffix.
+    """
+    # pandas picks an engine from the suffix and refuses others (".xls",
+    # ".csv"); a fixed engine would write those as xlsx, so refuse them here.
+    ext = path.suffix[1:]
+    if ext not in _EXCEL_SUFFIXES:
+        msg = f"No engine for filetype: '{ext}'"
+        raise ValueError(msg)
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        frame.to_excel(writer, index=False)
+        for sheet in writer.sheets.values():
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+
+
 class _Plan(NamedTuple):
     """
     The requests one :meth:`CensusTrade.get_data` call makes.
@@ -1640,7 +1678,7 @@ class CensusTrade(_CensusBase):
         """
         out = Path(path)
         frame = self._get_frame(endpoint, **kwargs)
-        frame.to_excel(out, index=False)
+        _write_excel(frame, out)
         _log.info("Wrote %d rows to %s", len(frame), out)
         return out
 

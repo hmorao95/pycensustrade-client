@@ -23,11 +23,12 @@ Layout:
   not deployed. Build output (`docs/_build/`) is gitignored.
 
 Shared plumbing comes from [`wrapkit`](https://github.com/hmorao95/wrapkit),
-pinned by git tag in `pyproject.toml`: the package logger and key redaction
-filter, CLI logging and the `main()` runner, polars conversion, the CSV/Parquet/JSON
-writers and the Fire helpers. Fix shared bugs there, release a tag, then bump
-the pin here. The request limit (`RATE_LIMIT`, one request per second, a
-client choice: the Census Bureau publishes none), the throttles
+required from PyPI as `wrapkit>=0.5,<0.6` in `pyproject.toml`: the package
+logger and key redaction filter, CLI logging and the `main()` runner, polars
+conversion, the CSV/Parquet/JSON writers and the Fire helpers. Fix shared bugs
+there, release a new version, then raise the range here. The request limit
+(`RATE_LIMIT`, one request per second, a client choice: the Census Bureau
+publishes none), the throttles
 (`Throttle`/`AsyncThrottle` keyed on `api.census.gov`, so sync and async share
 one budget) and the retries (`get_with_retries`/`aget_with_retries`) come from
 `wrapkit.http` too; `tests/conftest.py` lifts the limit for tests that do not

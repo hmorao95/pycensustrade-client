@@ -19,6 +19,7 @@ import fire
 import pandas as pd
 import pytest
 import requests
+from openpyxl import load_workbook
 
 from census_trade import CensusTrade, add_freight_metrics, core, drop_aggregates
 
@@ -443,6 +444,34 @@ def test_writers(tmp_path: Path, writer: str) -> None:
     )
     assert out.exists()
     assert out.stat().st_size > 0
+
+
+def test_to_excel_keeps_formula_text_as_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text starting with ``=``, in a cell or a header, is stored as text."""
+    ct, _ = _client(_DATA_ROUTES)
+    payload = '=HYPERLINK("http://x","y")'
+    frame = pd.DataFrame({"CTY_NAME": [payload], "=1+1": ["a"]})
+    monkeypatch.setattr(ct, "_get_frame", lambda *_a, **_k: frame)
+    out = ct.to_excel(tmp_path / "x.xlsx", "imports/hs", start="2024-01")
+    book = load_workbook(out)
+    assert book.sheetnames == ["Sheet1"]  # pandas' default sheet name, as before
+    sheet = book.active
+    assert sheet is not None
+    header, value, text = sheet["A1"], sheet["A2"], sheet["B1"]
+    assert (header.value, header.data_type) == ("CTY_NAME", "s")
+    assert (value.value, value.data_type) == (payload, "s")
+    assert (text.value, text.data_type) == ("=1+1", "s")
+
+
+@pytest.mark.parametrize("name", ["x.xls", "x.csv", "x"])
+def test_to_excel_refuses_non_excel_suffixes(tmp_path: Path, name: str) -> None:
+    """A suffix pandas has no Excel writer for raises, as pandas did."""
+    ct, _ = _client(_DATA_ROUTES)
+    with pytest.raises(ValueError, match="No engine for filetype"):
+        ct.to_excel(tmp_path / name, "imports/hs", start="2024-01")
+    assert not (tmp_path / name).exists()
 
 
 def _cli(tmp_path: Path) -> core._Cli:
