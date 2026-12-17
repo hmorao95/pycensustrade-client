@@ -117,15 +117,17 @@ class _FakeSession:
         self.values = values
         self.response = response
         self.calls = 0
+        self.headers: dict[str, str] = {}  # the session's own: none
 
     def get(
         self,
         url: str,
         params: list[tuple[str, str]],
         timeout: float,
+        headers: dict[str, str] | None = None,
     ) -> _FakeResponse:
         """Return the rows for the request's ``time`` span."""
-        del url, timeout  # The signature mirrors requests.Session.get.
+        del url, timeout, headers  # The signature mirrors requests.Session.get.
         self.calls += 1
         if self.response is not None:
             return self.response
@@ -565,7 +567,7 @@ def test_async_rejects_bad_concurrency() -> None:
 def test_async_owned_client_closed_and_user_agent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A lazily created client carries the User-Agent and is closed on exit."""
+    """The client's own httpx client carries the User-Agent and is closed on exit."""
     seen: list[httpx.Request] = []
     created: list[httpx.AsyncClient] = []
     real = httpx.AsyncClient
@@ -585,11 +587,38 @@ def test_async_owned_client_closed_and_user_agent(
 
     ct = run(main())
     assert created[0].is_closed
-    assert ct._client is None
+    assert ct.session is created[0]
     assert seen[0].headers["User-Agent"] == _USER_AGENT
     assert seen[0].url.params["key"] == _KEY
     assert _KEY not in repr(ct)
     assert repr(ct).startswith("AsyncCensusTrade(api_key=set")
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [({"User-Agent": "someone-else/1.0"}, "someone-else/1.0"), ({}, _USER_AGENT)],
+)
+def test_async_user_agent_on_a_callers_client(
+    headers: dict[str, str], expected: str
+) -> None:
+    """A caller's client keeps its own User-Agent; httpx's default is replaced."""
+    seen: list[httpx.Request] = []
+    supplied = httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler(seen)), headers=headers
+    )
+
+    async def main() -> AsyncCensusTrade:
+        """Make one request through the caller's client."""
+        async with AsyncCensusTrade(
+            api_key=_KEY, requests_per_second=None, client=supplied
+        ) as ct:
+            await ct.variables("imports/hs")
+        await supplied.aclose()
+        return ct
+
+    ct = run(main())
+    assert seen[0].headers["User-Agent"] == expected
+    assert repr(ct) == "AsyncCensusTrade(api_key=set)"
 
 
 def test_async_supplied_client_stays_open() -> None:

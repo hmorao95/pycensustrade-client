@@ -75,20 +75,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, overload
 import httpx  # Async HTTP client backing :class:`AsyncCensusTrade`.
 import pandas as pd  # The core tabular data type used throughout the module.
 import requests  # HTTP client for calling the Census API.
-from wrapkit.http import (  # Shared request limit, throttles and retries.
-    AsyncThrottle,
-    RateLimit,
-    RetryPolicy,
-    Throttle,
-    aget_with_retries,
-    get_with_retries,
+from wrapkit.client import (  # Session, throttle, retries and key masking.
+    AsyncBaseClient,
+    BaseClient,
 )
+from wrapkit.http import RateLimit, RetryPolicy  # The request limit and retries.
 from wrapkit.io import write_frame  # Shared CSV/Parquet/JSON writer.
-from wrapkit.log import (  # Shared logging and key redaction.
-    RedactFilter,
-    loggable,
-    package_logger,
-)
+from wrapkit.log import package_logger  # Shared package logger.
 
 from census_trade.endpoints import _ENDPOINTS
 from census_trade.incremental import (
@@ -104,9 +97,11 @@ from census_trade.tidy import _to_tidy
 from census_trade.transforms import drop_aggregates
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    import logging
+    from collections.abc import Mapping, Sequence
 
     import polars as pl
+    from wrapkit.log import RedactFilter
 
 
 # A decoded response: rows (header first) for data queries, a dict for metadata.
@@ -119,7 +114,10 @@ _BASE_URL = "https://api.census.gov/data/timeseries/intltrade/"
 # Environment variable consulted for the API key when none is passed explicitly.
 _ENV_KEY = "CENSUS_API_KEY"
 
-# Sent with every request from a session this package creates.
+# Default per-request timeout in seconds.
+_TIMEOUT = 120.0
+
+# The User-Agent of every request, unless a caller's session sets its own.
 _USER_AGENT = "census-trade-client (+https://github.com/hmorao95/census-trade-client)"
 
 # Variables requested when the caller names none: partner, values, quantities,
@@ -191,47 +189,14 @@ _MAX_RETRIES = 4  # retries after the first attempt, so five attempts in all
 # handler, e.g. ``logging.getLogger("census_trade").setLevel("DEBUG")``.
 _log = package_logger("census_trade")
 
-# The Census API carries the key in the URL, and both HTTP clients log full URLs
-# (urllib3 at DEBUG, also when it retries; httpx at INFO). One filter for the
-# process masks any ``key=<value>`` query parameter (at a word boundary, so not
-# inside ``api_key``) and every key a client uses (see ``_register_secret``) on
-# those loggers and on the package logger. Records are never dropped.
-_REDACT_FILTER = RedactFilter(["key"]).install("census_trade")
-
-
-def _register_secret(api_key: str | None) -> None:
-    """
-    Register an API key with the redaction filter.
-
-    Args:
-        api_key (str | None): The key to scrub from logs; ``None`` or a key
-            shorter than eight characters is ignored (the URL pattern still
-            masks it).
-    """
-    _REDACT_FILTER.register(api_key)
-
-
-def _loggable(params: Sequence[tuple[str, str]]) -> str:
-    """
-    Render request parameters for a log line, without the API key.
-
-    Args:
-        params (Sequence[tuple[str, str]]): Request parameters as (name, value)
-            pairs, possibly including ``key``.
-
-    Returns:
-        str: ``name=value`` pairs joined by ``&``, with ``key`` left out.
-    """
-    return loggable(params, ["key"])
-
 
 def _redact(text: str, secret: str | None) -> str:
     """
     Remove a secret from a piece of text.
 
-    The Census API takes the key as a URL parameter, so exception messages from
-    ``requests`` can contain it. Every message that leaves this module goes
-    through here.
+    The Census API takes the key as a URL parameter, so an error answer or a
+    transport error can quote it. Every message that leaves this module goes
+    through here, on top of the masking wrapkit applies.
 
     Args:
         text (str): The message to clean.
@@ -261,46 +226,35 @@ def _retry_policy(max_retries: int) -> RetryPolicy:
     return RetryPolicy(max_retries=max_retries)
 
 
-def _decode(
-    status: int, text: str, decode_json: Callable[[], Any], api_key: str | None
-) -> _Payload:
+def _check_retries(max_retries: int) -> None:
     """
-    Turn an answer into a payload, or raise the module's error for it.
-
-    The Census API answers "no rows" with HTTP 204 and an empty body, which
-    becomes an empty list. Errors come back as plain text with a 4xx status, or
-    as an HTML page for a bad key; both are raised with the key removed. Shared
-    by the sync (``requests``) and async (``httpx``) clients.
+    Refuse a negative ``max_retries``.
 
     Args:
-        status (int): The HTTP status.
-        text (str): The body.
-        decode_json (Callable[[], Any]): Decodes the body as JSON (the
-            response's ``json`` method).
-        api_key (str | None): The key to scrub from messages.
-
-    Returns:
-        _Payload: The decoded payload (a list of rows, or a metadata dict).
+        max_retries (int): Retries of a transient failure.
 
     Raises:
-        RuntimeError: On an error status or a non-JSON body.
+        ValueError: If ``max_retries`` is negative.
     """
-    if status == 204 or not text.strip():  # ruff: ignore[magic-value-comparison] - HTTP 204 No Content
-        return []
-    if status >= 400:  # ruff: ignore[magic-value-comparison] - HTTP error range
-        body = text.strip()[:300]
-        msg = _redact(f"Census API error (HTTP {status}): {body}", api_key)
-        raise RuntimeError(msg)
-    try:
-        payload: _Payload = decode_json()
-    except ValueError:
-        body = text.strip()[:300]
-        msg = _redact(
-            f"Census API returned a non-JSON response (often an invalid API key): {body}",
-            api_key,
-        )
-        raise RuntimeError(msg) from None
-    return payload
+    if max_retries < 0:
+        msg = f"max_retries must be 0 or more, not {max_retries}"
+        raise ValueError(msg)
+
+
+def _no_rows(resp: requests.Response | httpx.Response) -> bool:
+    """
+    Tell whether an answer means "no rows": HTTP 204 or an empty body.
+
+    The Census API answers a query without rows with HTTP 204 and an empty
+    body; any other answer with an empty body is read the same way.
+
+    Args:
+        resp (requests.Response | httpx.Response): The answer.
+
+    Returns:
+        bool: ``True`` when the answer carries no rows.
+    """
+    return resp.status_code == 204 or not resp.text.strip()  # ruff: ignore[magic-value-comparison] - HTTP 204 No Content
 
 
 def _write_excel(frame: pd.DataFrame, path: Path) -> None:
@@ -356,62 +310,165 @@ class _Plan(NamedTuple):
 
 class _CensusBase:
     """
-    What the sync and async clients share: settings, queries and results.
+    What the sync and async clients share: settings, hooks, queries and results.
 
-    Everything here is free of I/O: the key, the timeout and retry settings,
-    endpoint validation, the ``get`` list and predicates of a query,
-    and turning the decoded payloads into a DataFrame. :class:`CensusTrade` and
-    :class:`AsyncCensusTrade` add the transport.
-
-    Args:
-        api_key (str | None): Census API key, or ``None`` to read
-            ``CENSUS_API_KEY``.
-        timeout (float): Per-request timeout in seconds.
-        requests_per_second (float | None): Network requests per second, at
-            most :data:`RATE_LIMIT` (one per second); ``None`` means that
-            limit. Faster raises :class:`~wrapkit.http.RateLimitError`.
-        max_retries (int): Retries of a transient failure; 0 disables them.
+    The class attributes are the settings wrapkit's
+    :class:`~wrapkit.client.BaseClient` and
+    :class:`~wrapkit.client.AsyncBaseClient` read: the base URL, the timeout,
+    :data:`RATE_LIMIT` shared under the ``api.census.gov`` throttle key, the
+    retries, and the ``key`` query parameter (masked in logs and errors).
+    Each client sends ``_USER_AGENT`` unless a caller's session (or
+    ``httpx`` client) sets a User-Agent of its own. The hooks
+    keep the Census API's behaviour: the key is read from ``CENSUS_API_KEY``
+    as before (``_resolve_key``), ``repr`` says only whether a key is set
+    (``_repr_fields``), HTTP 204 or an empty body means "no rows" and other
+    errors raise :class:`RuntimeError` with the key removed (``_check`` and
+    ``_decode_json``). The rest is free of I/O: endpoint validation, the
+    ``get`` list and predicates of a query, and turning the decoded payloads
+    into a DataFrame. :class:`CensusTrade` and :class:`AsyncCensusTrade` add
+    the transport.
     """
 
-    def __init__(
-        self,
-        api_key: str | None = None,
-        timeout: float = 120.0,
-        requests_per_second: float | None = None,
-        max_retries: int = _MAX_RETRIES,
-    ) -> None:
-        """
-        Set up the shared settings; see the class docstring for the arguments.
+    distribution: ClassVar[str] = "census-trade-client"
+    project_url: ClassVar[str] = "https://github.com/hmorao95/census-trade-client"
+    default_base_url: ClassVar[str] = _BASE_URL
+    default_timeout: ClassVar[float] = _TIMEOUT
+    rate_limit: ClassVar[RateLimit | None] = RATE_LIMIT
+    throttle_key: ClassVar[str | None] = _HOST
+    retry_policy: ClassVar[RetryPolicy] = _retry_policy(_MAX_RETRIES)
+    logger: ClassVar[logging.Logger] = _log
+    error_class: ClassVar[type[Exception]] = RuntimeError
+    key_env: ClassVar[str | tuple[str, ...]] = _ENV_KEY
+    # The key travels as the ``key`` query parameter: masked in every log
+    # record (urllib3 and httpx log full URLs) and in transport errors.
+    key_params: ClassVar[tuple[str, ...]] = ("key",)
+    # Answers are read with the encoding requests or httpx choose, as before.
+    response_encoding: ClassVar[str | None] = None
+    # A caller's session that sets its own User-Agent keeps it, as before.
+    force_user_agent: ClassVar[bool] = False
 
-        Args:
-            api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
-            timeout (float): Per-request timeout in seconds.
-            requests_per_second (float | None): Network requests per second,
-                at most :data:`RATE_LIMIT`; ``None`` for that limit.
-            max_retries (int): Retries of a transient failure; 0 disables them.
+    # Set by wrapkit's base classes.
+    _api_key: str | None
+    _redact: ClassVar[RedactFilter]
 
-        Raises:
-            ValueError: If ``max_retries`` is negative.
+    @property
+    def api_key(self) -> str | None:
         """
-        if max_retries < 0:
-            msg = f"max_retries must be 0 or more, not {max_retries}"
-            raise ValueError(msg)
-        self.max_retries = max_retries
-        self.api_key = api_key or os.environ.get(_ENV_KEY)
-        _register_secret(self.api_key)
-        self.timeout = timeout
-        self.requests_per_second = requests_per_second
-        self._retry = _retry_policy(max_retries)
+        The Census API key, or ``None`` when there is none.
 
-    def __repr__(self) -> str:
-        """
-        Describe the client without revealing the API key.
+        Assigning a key registers it with the redaction filter, so a key set
+        after construction is masked too.
 
         Returns:
-            str: A short representation saying whether a key is configured.
+            str | None: The key.
         """
-        key = "set" if self.api_key else "missing"
-        return f"{type(self).__name__}(api_key={key})"
+        return self._api_key
+
+    @api_key.setter
+    def api_key(self, value: str | None) -> None:
+        """
+        Set the key and register it with the redaction filter.
+
+        Args:
+            value (str | None): The new key, or ``None`` for none.
+        """
+        self._api_key = value
+        self._redact.register(value)
+
+    def _resolve_key(self, api_key: str | None) -> str | None:  # ruff: ignore[no-self-use] - a wrapkit hook
+        """
+        Return the key to use: the one given, else ``CENSUS_API_KEY``.
+
+        Unlike wrapkit's default, an empty ``api_key`` also falls back to the
+        environment, and the key is used as given (not stripped), as before.
+
+        Args:
+            api_key (str | None): The ``api_key`` argument.
+
+        Returns:
+            str | None: The key, or ``None`` (or ``""``) for none.
+        """
+        return api_key or os.environ.get(_ENV_KEY)
+
+    def _repr_fields(self) -> dict[str, object]:
+        """
+        Return what ``repr`` shows: only whether a key is configured.
+
+        Returns:
+            dict[str, object]: ``api_key``, ``"set"`` or ``"missing"``.
+        """
+        return {"api_key": "set" if self._api_key else "missing"}
+
+    def _check(self, resp: requests.Response | httpx.Response, label: str) -> None:
+        """
+        Raise :class:`RuntimeError` for an error answer, with the key removed.
+
+        Errors come back as plain text with a 4xx status. HTTP 204 and an
+        empty body pass whatever the status: they mean "no rows".
+
+        Args:
+            resp (requests.Response | httpx.Response): The answer.
+            label (str): The request's path (unused: the message names the
+                status).
+
+        Raises:
+            RuntimeError: On an error status with a body.
+        """
+        del label
+        if _no_rows(resp):
+            return
+        status = resp.status_code
+        if status >= 400:  # ruff: ignore[magic-value-comparison] - HTTP error range
+            body = resp.text.strip()[:300]
+            msg = _redact(f"Census API error (HTTP {status}): {body}", self._api_key)
+            raise RuntimeError(msg)
+
+    def _decode_json(
+        self, resp: requests.Response | httpx.Response, label: str
+    ) -> _Payload:
+        """
+        Decode an answer that passed :meth:`_check` into a payload.
+
+        Args:
+            resp (requests.Response | httpx.Response): The answer.
+            label (str): The request's path (unused).
+
+        Returns:
+            _Payload: The rows (an empty list for HTTP 204 or an empty body),
+            or a metadata dict.
+
+        Raises:
+            RuntimeError: If the body is not JSON (often an HTML page for an
+                invalid key), with the key removed.
+        """
+        del label
+        if _no_rows(resp):
+            return []
+        try:
+            payload: _Payload = resp.json()
+        except ValueError:
+            body = resp.text.strip()[:300]
+            msg = _redact(
+                f"Census API returned a non-JSON response (often an invalid API key): {body}",
+                self._api_key,
+            )
+            raise RuntimeError(msg) from None
+        return payload
+
+    def _failure(self, exc: Exception) -> RuntimeError:
+        """
+        Turn a transport error into the module's error, with the key removed.
+
+        Args:
+            exc (Exception): The ``requests`` or ``httpx`` error (wrapkit has
+                already masked the ``key`` parameter in its message).
+
+        Returns:
+            RuntimeError: The error to raise (``from None``).
+        """
+        return RuntimeError(
+            _redact(f"Request to the Census API failed: {exc}", self._api_key)
+        )
 
     def _key_params(self) -> list[tuple[str, str]]:
         """
@@ -430,9 +487,6 @@ class _CensusBase:
                 "https://api.census.gov/data/key_signup.html."
             )
             raise ValueError(msg)
-        # Registered here rather than in __init__ so a key assigned after
-        # construction is covered too.
-        _register_secret(self.api_key)
         return [("key", self.api_key)]
 
     @staticmethod
@@ -625,14 +679,17 @@ class _CensusBase:
         return _to_tidy(frame, plan.name) if tidy else frame
 
 
-class CensusTrade(_CensusBase):
+class CensusTrade(_CensusBase, BaseClient):
     """
     Client for the U.S. Census Bureau international trade timeseries API.
 
     One instance authenticates, lists endpoints and their variables, and pulls
-    monthly trade rows into tidy DataFrames. Network access, throttling and
-    retries are handled internally. The async twin is
-    :class:`AsyncCensusTrade`, also reachable as ``CensusTrade.AsyncAPI``.
+    monthly trade rows into tidy DataFrames. The session, the User-Agent, the
+    timeout, the throttle, the retries and the masking of the key come from
+    wrapkit's :class:`~wrapkit.client.BaseClient`; use the client as a
+    context manager, or call :meth:`close`, to close a session it created.
+    The async twin is :class:`AsyncCensusTrade`, also reachable as
+    ``CensusTrade.AsyncAPI``.
 
     Args:
         api_key (str | None): Census API key. When omitted the
@@ -645,8 +702,10 @@ class CensusTrade(_CensusBase):
             (:data:`RATE_LIMIT`), shared by every client in the process.
             ``None`` means that rate; a slower rate is allowed, a faster one
             raises :class:`~wrapkit.http.RateLimitError`.
-        session (requests.Session | None): Optional pre-configured session, used
-            as passed. When omitted a new one with the package User-Agent is made.
+        session (requests.Session | None): Optional pre-configured session; it
+            is never closed by the client, and a User-Agent it sets is kept
+            (one that sets none, keeping requests' own, sends the package
+            User-Agent). When omitted the client makes (and closes) its own.
         max_retries (int): How often a transient failure (HTTP 429, 500, 502,
             503, 504, a connection error or a timeout) is retried, with
             exponential backoff (about 1s, 2s, 4s, 8s, jittered, capped at 30s;
@@ -663,7 +722,7 @@ class CensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        timeout: float = 120.0,
+        timeout: float = _TIMEOUT,
         requests_per_second: float | None = None,
         session: requests.Session | None = None,
         max_retries: int = _MAX_RETRIES,
@@ -676,77 +735,43 @@ class CensusTrade(_CensusBase):
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network requests per second,
                 at most :data:`RATE_LIMIT`; ``None`` for that limit.
-            session (requests.Session | None): Optional HTTP session, used as-is.
+            session (requests.Session | None): Optional HTTP session.
             max_retries (int): Retries of a transient failure; 0 disables them.
-                A ``requests_per_second`` faster than :data:`RATE_LIMIT` raises
-                :class:`~wrapkit.http.RateLimitError` (from the throttle).
-        """
+
+        Raises:
+            ValueError: If ``max_retries`` is negative, or (as
+                :class:`~wrapkit.http.RateLimitError`, from the throttle) if
+                ``requests_per_second`` is faster than :data:`RATE_LIMIT`.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised by _check_retries and wrapkit's throttle
+        _check_retries(max_retries)
         super().__init__(
-            api_key,
-            timeout,
-            requests_per_second,
-            max_retries,
+            api_key=api_key,
+            timeout=timeout,
+            requests_per_second=requests_per_second,
+            session=session,
+            max_retries=max_retries,
         )
-        if session is None:
-            session = requests.Session()
-            session.headers["User-Agent"] = _USER_AGENT
-        self.session = session
-        # Gates every attempt; shares its budget with every client of the host.
-        self._throttle = Throttle(
-            requests_per_second, _log, limit=RATE_LIMIT, key=_HOST
-        )
+        self.user_agent = _USER_AGENT
+        self.max_retries = max_retries
+        self.requests_per_second = requests_per_second
 
     # ------------------------------------------------------------------ #
     # HTTP
     # ------------------------------------------------------------------ #
-    def _get(self, path: str, params: Sequence[tuple[str, str]]) -> requests.Response:
-        """
-        GET a path, retrying transient failures, and return the last response.
-
-        Every attempt waits on the throttle. HTTP 429/500/502/503/504 and
-        connection errors or timeouts are retried up to ``max_retries`` times
-        by :func:`wrapkit.http.get_with_retries` (see :func:`_retry_policy` for
-        the waits), each retry logged at WARNING with the path only. Once the
-        retries are used up the last response is returned (and turned into the
-        usual error by ``_decode``) or the last transport error raised.
-
-        Args:
-            path (str): Path below the base URL.
-            params (Sequence[tuple[str, str]]): Query parameters, key included.
-
-        Returns:
-            requests.Response: The final response, whatever its status.
-
-        Raises:
-            RuntimeError: On a network failure that is not retried, or persists.
-        """
-        _log.debug("GET %s %s", path, _loggable(params))
-        try:
-            return get_with_retries(
-                self.session,
-                _BASE_URL + path,
-                policy=self._retry,
-                throttle=self._throttle,
-                logger=_log,
-                label=path,
-                params=list(params),
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            # requests puts the full URL, key included, in its messages.
-            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
-            raise RuntimeError(msg) from None
-
     def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
         """
         Perform one GET against the API and return the decoded JSON payload.
 
-        Every call goes to the API (see :meth:`_get` for the retries); nothing
-        is stored on disk. The Census API answers "no rows" with
-        HTTP 204 and an empty body, which is returned as an empty list. Errors
-        come back as plain text with a 4xx status, or as an HTML page for a bad
-        key; both are raised as :class:`RuntimeError` with the API key removed
-        (by ``_decode``; network failures by :meth:`_get`).
+        The request goes through wrapkit's ``_send``: every attempt waits on
+        the throttle, and HTTP 429/500/502/503/504 and connection errors or
+        timeouts are retried up to ``max_retries`` times (see
+        :func:`_retry_policy` for the waits), each retry logged at WARNING
+        with the path only. Every call goes to the API; nothing is stored on
+        disk. The Census API answers "no rows" with HTTP 204 and an empty
+        body, which is returned as an empty list. Errors come back as plain
+        text with a 4xx status, or as an HTML page for a bad key; both are
+        raised as :class:`RuntimeError` with the API key removed (by
+        ``_check`` and ``_decode_json``).
 
         Args:
             path (str): Path below the base URL (an endpoint, or its
@@ -756,9 +781,16 @@ class CensusTrade(_CensusBase):
 
         Returns:
             _Payload: The decoded payload (a list of rows, or a metadata dict).
-        """
-        resp = self._get(path, params)
-        return _decode(resp.status_code, resp.text, resp.json, self.api_key)
+
+        Raises:
+            RuntimeError: On a network failure that is not retried, or
+                persists, with the key removed.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised as self._failure(exc)
+        try:
+            resp = self._send("GET", path, params=list(params))
+        except requests.RequestException as exc:
+            raise self._failure(exc) from None
+        return self._decode_json(resp, path)
 
     # ------------------------------------------------------------------ #
     # Metadata
@@ -1085,7 +1117,7 @@ class CensusTrade(_CensusBase):
         return changed
 
 
-class AsyncCensusTrade(_CensusBase):
+class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
     """
     Async counterpart of :class:`CensusTrade`, backed by ``httpx.AsyncClient``.
 
@@ -1095,7 +1127,8 @@ class AsyncCensusTrade(_CensusBase):
     query run concurrently, at most ``max_concurrency`` at a time, while the
     throttle still spaces network requests (one budget with the sync
     client). The User-Agent, the error handling and the log lines are shared
-    with the sync client.
+    with the sync client; the transport comes from wrapkit's
+    :class:`~wrapkit.client.AsyncBaseClient`.
 
     Use it as an async context manager so the HTTP client is closed (or call
     :meth:`aclose`)::
@@ -1119,8 +1152,9 @@ class AsyncCensusTrade(_CensusBase):
         requests_per_second (float | None): As for :class:`CensusTrade`: at
             most :data:`RATE_LIMIT`, ``None`` for that limit.
         client (httpx.AsyncClient | None): HTTP client to reuse; it is never
-            closed by this object. By default one is created on first use and
-            closed by :meth:`aclose`.
+            closed by this object, and a User-Agent it sets is kept. By
+            default one is created with the object and closed by
+            :meth:`aclose`.
         max_concurrency (int): Most requests in flight at once.
         max_retries (int): Retries of a transient failure, as for
             :class:`CensusTrade` (waits use ``asyncio.sleep``); 0 disables them.
@@ -1129,7 +1163,7 @@ class AsyncCensusTrade(_CensusBase):
     def __init__(
         self,
         api_key: str | None = None,
-        timeout: float = 120.0,
+        timeout: float = _TIMEOUT,
         requests_per_second: float | None = None,
         client: httpx.AsyncClient | None = None,
         max_concurrency: int = _MAX_CONCURRENCY,
@@ -1143,112 +1177,42 @@ class AsyncCensusTrade(_CensusBase):
             timeout (float): Per-request timeout in seconds.
             requests_per_second (float | None): Network requests per second,
                 at most :data:`RATE_LIMIT`; ``None`` for that limit.
-            client (httpx.AsyncClient | None): Optional HTTP client, used as-is.
+            client (httpx.AsyncClient | None): Optional HTTP client.
             max_concurrency (int): Most requests in flight at once.
             max_retries (int): Retries of a transient failure; 0 disables them.
 
         Raises:
-            ValueError: If ``max_concurrency`` is below 1 (a
-                ``requests_per_second`` faster than :data:`RATE_LIMIT` raises
-                :class:`~wrapkit.http.RateLimitError`, a ``ValueError``).
+            ValueError: If ``max_retries`` is negative or ``max_concurrency``
+                is below 1 (a ``requests_per_second`` faster than
+                :data:`RATE_LIMIT` raises :class:`~wrapkit.http.RateLimitError`,
+                a ``ValueError``).
         """
-        super().__init__(
-            api_key,
-            timeout,
-            requests_per_second,
-            max_retries,
-        )
+        _check_retries(max_retries)
         if max_concurrency < 1:
             msg = f"max_concurrency must be at least 1, not {max_concurrency}"
             raise ValueError(msg)
-        self.max_concurrency = max_concurrency
-        # A caller-supplied client is never closed here; a lazily created one is.
-        self._client = client
-        self._owns_client = client is None
-        # Gates every attempt; the same budget as the sync client's throttle.
-        self._throttle = AsyncThrottle(
-            requests_per_second, _log, limit=RATE_LIMIT, key=_HOST
+        super().__init__(
+            api_key=api_key,
+            timeout=timeout,
+            requests_per_second=requests_per_second,
+            session=client,
+            max_retries=max_retries,
         )
-
-    async def __aenter__(self) -> AsyncCensusTrade:  # ruff: ignore[non-self-return-type] - concrete class is fine
-        """
-        Enter the async context.
-
-        Returns:
-            AsyncCensusTrade: This client.
-        """
-        return self
-
-    async def __aexit__(self, *_exc: object) -> None:
-        """Close the HTTP client this object created, on leaving the context."""
-        await self.aclose()
-
-    async def aclose(self) -> None:
-        """Close the HTTP client if this object created it."""
-        if self._owns_client and self._client is not None:
-            await self._client.aclose()
-            self._client = None
-
-    def _http(self) -> httpx.AsyncClient:
-        """
-        Return the HTTP client, creating it on first use.
-
-        Returns:
-            httpx.AsyncClient: The client.
-        """
-        if self._client is None:
-            self._client = httpx.AsyncClient(headers={"User-Agent": _USER_AGENT})
-            self._owns_client = True
-        return self._client
+        self.user_agent = _USER_AGENT
+        self.max_retries = max_retries
+        self.requests_per_second = requests_per_second
+        self.max_concurrency = max_concurrency
 
     # ------------------------------------------------------------------ #
     # HTTP
     # ------------------------------------------------------------------ #
-    async def _get(
-        self, path: str, params: Sequence[tuple[str, str]]
-    ) -> httpx.Response:
-        """
-        GET a path, retrying transient failures, and return the last response.
-
-        The async twin of :meth:`CensusTrade._get`, over
-        :func:`wrapkit.http.aget_with_retries`: the same retry policy and log
-        lines, waiting with ``asyncio.sleep``; every attempt waits on the
-        throttle.
-
-        Args:
-            path (str): Path below the base URL.
-            params (Sequence[tuple[str, str]]): Query parameters, key included.
-
-        Returns:
-            httpx.Response: The final response, whatever its status.
-
-        Raises:
-            RuntimeError: On a network failure that is not retried, or persists.
-        """
-        _log.debug("GET %s %s", path, _loggable(params))
-        try:
-            return await aget_with_retries(
-                self._http(),
-                _BASE_URL + path,
-                policy=self._retry,
-                throttle=self._throttle,
-                logger=_log,
-                label=path,
-                params=list(params),
-                timeout=self.timeout,
-            )
-        except httpx.HTTPError as exc:
-            # httpx may put the full URL, key included, in its messages.
-            msg = _redact(f"Request to the Census API failed: {exc}", self.api_key)
-            raise RuntimeError(msg) from None
-
     async def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
         """
         Perform one async GET and return the decoded JSON payload.
 
         The async twin of :meth:`CensusTrade._request`: the same throttle,
-        retries, HTTP 204 handling and errors, with the key removed from every
-        message.
+        retries (waiting with ``asyncio.sleep``), HTTP 204 handling and
+        errors, with the key removed from every message.
 
         Args:
             path (str): Path below the base URL.
@@ -1257,9 +1221,16 @@ class AsyncCensusTrade(_CensusBase):
 
         Returns:
             _Payload: The decoded payload (a list of rows, or a metadata dict).
-        """
-        resp = await self._get(path, params)
-        return _decode(resp.status_code, resp.text, resp.json, self.api_key)
+
+        Raises:
+            RuntimeError: On a network failure that is not retried, or
+                persists, with the key removed.
+        """  # ruff: ignore[docstring-extraneous-exception] - raised as self._failure(exc)
+        try:
+            resp = await self._send("GET", path, params=list(params))
+        except httpx.HTTPError as exc:
+            raise self._failure(exc) from None
+        return self._decode_json(resp, path)
 
     # ------------------------------------------------------------------ #
     # Metadata

@@ -2,9 +2,10 @@
 Shared pytest fixtures, and the fake session the module tests share.
 
 The autouse :func:`request_limit` fixture gives each test a fresh throttle
-budget and, unless the test asks for :func:`provider_limit`, lifts the
-client's one-request-per-second ceiling so the suite does not sleep; tests that
-check the ceiling request ``provider_limit`` and keep the real one.
+budget (wrapkit's ``wrapkit_fresh_throttles``) and, unless the test asks for
+:func:`provider_limit`, lifts the clients' one-request-per-second ceiling so
+the suite does not sleep; tests that check the ceiling request
+``provider_limit`` and keep the real one.
 """
 
 from __future__ import annotations
@@ -14,39 +15,45 @@ import logging
 from typing import TYPE_CHECKING
 
 import pytest
-import wrapkit.http
 from wrapkit.http import RateLimit
 
-from census_trade import CensusTrade
+from census_trade import AsyncCensusTrade, CensusTrade
 from census_trade.cli import _CLI_HANDLER_FLAG
 from census_trade.client import _BASE_URL, RATE_LIMIT
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+# wrapkit's fixtures: a fresh throttle history and a temporary daily ledger.
+pytest_plugins = ["wrapkit.testing"]
+
 
 @pytest.fixture(autouse=True)
 def request_limit(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    wrapkit_fresh_throttles: None,
 ) -> None:
     """
     Start every test with a fresh throttle budget and, usually, no ceiling.
 
     Throttles that share a key share one request history for the whole
     process, so a test would otherwise wait on a request made by the previous
-    one. Unless the test requests :func:`provider_limit`,
-    ``census_trade.client.RATE_LIMIT``
-    is replaced by an empty limit, so a client built with
-    ``requests_per_second=None`` does not throttle at all.
+    one. Unless the test requests :func:`provider_limit`, the clients'
+    ``rate_limit`` (:data:`census_trade.RATE_LIMIT`) is replaced by an empty
+    limit, so a client built with ``requests_per_second=None`` does not
+    throttle at all.
 
     Args:
         monkeypatch (pytest.MonkeyPatch): Undoes the patches after the test.
         request (pytest.FixtureRequest): Tells whether the test asked for the
             real limit.
+        wrapkit_fresh_throttles (None): Clears the shared throttle history
+            before and after the test.
     """
-    monkeypatch.setattr(wrapkit.http, "_SHARED", {})
     if "provider_limit" not in request.fixturenames:
-        monkeypatch.setattr("census_trade.client.RATE_LIMIT", RateLimit(source="tests"))
+        for client in (CensusTrade, AsyncCensusTrade):
+            monkeypatch.setattr(client, "rate_limit", RateLimit(source="tests"))
 
 
 @pytest.fixture
@@ -140,16 +147,21 @@ class _FakeSession:
         """Keep the routing table: (path, time predicate) -> response."""
         self.routes = routes
         self.calls: list[tuple[str, list[tuple[str, str]]]] = []
+        # The session's own headers (none), and those sent with each request.
+        self.headers: dict[str, str] = {}
+        self.sent_headers: list[dict[str, str]] = []
 
     def get(
         self,
         url: str,
         params: list[tuple[str, str]],
         timeout: float,  # ruff: ignore[unused-method-argument] - mirrors requests
+        headers: dict[str, str] | None = None,
     ) -> _FakeResponse:
         """Return the canned response for a URL and its ``time`` predicate."""
         path = url.removeprefix(_BASE_URL)
         self.calls.append((path, params))
+        self.sent_headers.append(dict(headers or {}))
         span = dict(params).get("time", "")
         return self.routes.get(
             (path, span), self.routes.get((path, "*"), _FakeResponse(204, ""))

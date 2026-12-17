@@ -47,6 +47,7 @@ class _ScriptedSession:
         """Keep the script and count the calls."""
         self.script = list(script)
         self.calls = 0
+        self.headers: dict[str, str] = {}  # the session's own: none
 
     def get(self, *_args: object, **_kwargs: object) -> _FakeResponse:
         """Play the next step of the script."""

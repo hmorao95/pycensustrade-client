@@ -15,8 +15,9 @@ and a python-fire CLI.
 Layout:
 
 - `src/census_trade/`: the package.
-  - `client.py`: `CensusTrade`, `AsyncCensusTrade`, `RATE_LIMIT`, key
-    redaction and retries; the only module that makes HTTP requests.
+  - `client.py`: `CensusTrade` and `AsyncCensusTrade` (built on wrapkit's
+    `BaseClient` and `AsyncBaseClient`), `RATE_LIMIT` and the retry policy;
+    the only module that makes HTTP requests.
   - `endpoints.py`: the supported endpoints and their code predicates.
   - `periods.py`: month parsing and the yearly split of a time range.
   - `parsing.py`: payload rows to typed frames, and polars conversion.
@@ -38,16 +39,29 @@ Layout:
 
 Shared plumbing comes from [`wrapkit`](https://github.com/hmorao95/wrapkit),
 required from PyPI as `wrapkit>=0.7,<0.8` in `pyproject.toml`: the package
-logger and key redaction filter, CLI logging and the `main()` runner, polars
-conversion, the CSV/Parquet/JSON writers and the Fire helpers. Fix shared bugs
-there, release a new version, then raise the range here. The request limit
-(`RATE_LIMIT`, one request per second, a client choice: the Census Bureau
-publishes none), the throttles
-(`Throttle`/`AsyncThrottle` keyed on `api.census.gov`, so sync and async share
-one budget) and the retries (`get_with_retries`/`aget_with_retries`) come from
-`wrapkit.http` too; `tests/conftest.py` lifts the limit for tests that do not
-request the `provider_limit` fixture. The wrapper keeps `_redact`, the tidy
-reshaping (its `variable` column and sort order), the incremental helpers
+logger, CLI logging and the `main()` runner, polars conversion, the
+CSV/Parquet/JSON writers and the Fire helpers. Fix shared bugs there, release a
+new version, then raise the range here.
+
+Both clients subclass `wrapkit.client.BaseClient` / `AsyncBaseClient`, which
+provide the session (or `httpx.AsyncClient`) and its closing, the User-Agent,
+the timeout, the throttle, the retries and the masking of the key. The
+settings are class attributes on `_CensusBase`, the mixin both clients share:
+the base URL, `RATE_LIMIT` (one request per second, a client choice: the
+Census Bureau publishes none) under the throttle key `api.census.gov`, so sync
+and async share one budget, the retry policy, `key_params = ("key",)` (the key
+travels in the URL, so wrapkit masks it in log records and transport errors),
+`response_encoding = None` and `force_user_agent = False` (a caller's session
+that sets its own User-Agent keeps it, as before; each `__init__` sets
+`user_agent` to `_USER_AGENT`). The documented hooks
+keep the API's behaviour: `_resolve_key` (an empty `api_key` also falls back
+to `CENSUS_API_KEY`), `_repr_fields` (`api_key=set|missing`), `_check` and
+`_decode_json` (HTTP 204 or an empty body is "no rows"; errors and non-JSON
+answers raise `RuntimeError` with the key removed). `_request` turns a
+transport error into `RuntimeError` ("Request to the Census API failed").
+`tests/conftest.py` lifts the limit (the classes' `rate_limit`) for tests that
+do not request the `provider_limit` fixture. The wrapper keeps `_redact`, the
+tidy reshaping (its `variable` column and sort order), the incremental helpers
 (their own key, NaN and CSV-reading rules), `to_excel` (default sheet name)
 and the code parser `_code_text` (it keeps codes as raw text).
 
@@ -117,17 +131,19 @@ codespell back to the versions in `uv.lock` if it moved them past those.
 - **Exceptions**: assign the message to a `msg` variable, then `raise` (ruff
   `EM`). User-facing messages are fine.
 - **HTTP**: every request goes through the single `CensusTrade._request` choke
-  point (`AsyncCensusTrade._request` for the async client), which handles
-  throttling (every attempt waits on the client's throttle; never
+  point (`AsyncCensusTrade._request` for the async client), which sends it
+  with wrapkit's `_send` (every attempt waits on the client's throttle; never
   add a request that bypasses it, and never raise the rate above
-  `RATE_LIMIT`), HTTP 204 (no rows) and error responses through the
-  shared `_decode` helper. Responses are never stored on disk. Tests stub `session.get` (an
+  `RATE_LIMIT`) and reads HTTP 204 (no rows) and error responses through the
+  `_check` and `_decode_json` hooks. Responses are never stored on disk (the
+  clients take no `cache_dir`). Tests stub `session.get` (an
   `httpx.MockTransport` client for async); never hit the network in tests.
 - **Secrets**: the API key is never logged or written to a file. The Census API carries the key in
   the request URL, so every error message passes through `_redact`, and log
-  records pass through `_REDACT_FILTER` (a `wrapkit.log.RedactFilter`: the `key`
-  pattern plus registered keys) on `census_trade`, `urllib3` and `httpx`. Keep it
-  that way, and test it.
+  records pass through the clients' `wrapkit.log.RedactFilter` (the `key`
+  pattern plus every key a client uses, installed by `BaseClient` from
+  `key_params`) on `census_trade`, `urllib3` and `httpx`. Keep it that way,
+  and test it.
 - **Line length**: formatter targets 88; `E501` allows up to 150.
 - **Imports**: fire is never imported at module level: the wrapkit CLI
   helpers that `main()` calls (`run`, `set_parse_fns`) import it lazily.
@@ -164,7 +180,11 @@ codespell back to the versions in `uv.lock` if it moved them past those.
 ## Tests
 
 - Never hit the network. Stub `session.get` with the fake session in
-  `tests/conftest.py` (`_FakeSession`, `_client`).
+  `tests/conftest.py` (`_FakeSession`, `_client`); a fake session needs a
+  `headers` mapping and must accept the `headers` argument, as wrapkit sends
+  the User-Agent with each request. `conftest.py` loads wrapkit's test
+  fixtures (`pytest_plugins = ["wrapkit.testing"]`) for a fresh throttle
+  history in every test.
 - CLI tests drive fire directly: `fire.Fire(cli, command=[...])`.
 - Add tests for every new behavior; keep coverage healthy.
 

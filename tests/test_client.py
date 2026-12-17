@@ -18,7 +18,7 @@ import requests
 from openpyxl import load_workbook
 
 from census_trade import CensusTrade
-from census_trade.client import _REDACT_FILTER, _USER_AGENT, _redact
+from census_trade.client import _USER_AGENT, _redact
 from census_trade.endpoints import _ENDPOINTS
 from tests.conftest import _DATA_ROUTES, _KEY, _client, _FakeResponse, _FakeSession
 
@@ -145,7 +145,76 @@ def test_key_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ct.api_key == _KEY
     assert _KEY not in repr(ct)
     assert "api_key=set" in repr(ct)
-    assert ct.session.headers["User-Agent"] == _USER_AGENT
+    assert isinstance(ct.session, requests.Session)
+    assert ct.user_agent == _USER_AGENT
+
+
+def test_empty_key_falls_back_to_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``api_key=""`` reads ``CENSUS_API_KEY``, as ``None`` does."""
+    monkeypatch.setenv("CENSUS_API_KEY", _KEY)
+    assert CensusTrade(api_key="").api_key == _KEY
+    monkeypatch.delenv("CENSUS_API_KEY")
+    assert repr(CensusTrade(api_key="")) == "CensusTrade(api_key=missing)"
+
+
+def test_repr_says_only_whether_a_key_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The repr names the class and the key's presence, nothing else."""
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    assert repr(CensusTrade(api_key=_KEY)) == "CensusTrade(api_key=set)"
+    assert repr(CensusTrade()) == "CensusTrade(api_key=missing)"
+
+
+def test_user_agent_on_a_callers_session() -> None:
+    """A caller's session keeps its own User-Agent; one without gets the package's."""
+    ct, session = _client(_DATA_ROUTES)
+    ct.variables("imports/hs")
+    session.headers["User-Agent"] = "someone-else/1.0"
+    ct.variables("imports/hs")
+    assert session.sent_headers == [{"User-Agent": _USER_AGENT}, {}]
+
+
+def test_own_session_sends_the_user_agent() -> None:
+    """A session the client made sends the package User-Agent, not requests' own."""
+    ct = CensusTrade(api_key=_KEY)
+    sent: list[object] = []
+
+    def get(url: str, **kwargs: object) -> _FakeResponse:
+        sent.append(kwargs.get("headers"))
+        return _DATA_ROUTES["imports/hs/variables.json", "*"]
+
+    ct.session.get = get  # type: ignore[method-assign,assignment]
+    ct.variables("imports/hs")
+    assert sent == [{"User-Agent": _USER_AGENT}]
+
+
+def test_key_assigned_later_is_masked(caplog: pytest.LogCaptureFixture) -> None:
+    """A key set on the attribute after construction is masked in logs too."""
+    ct = CensusTrade(api_key=None)
+    canary = "assigned-later-canary-246"
+    ct.api_key = canary
+    assert ct.api_key == canary
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        logging.getLogger("census_trade").debug("key is %s", canary)
+    assert canary not in caplog.text
+    assert "key is ***" in caplog.text
+
+
+def test_error_status_without_a_body_means_no_rows() -> None:
+    """An empty answer is "no rows" whatever its status, as before."""
+    ct, _ = _client({("imports/hs", "*"): _FakeResponse(404, "")})
+    frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2024-01")
+    assert frame.empty
+
+
+def test_own_session_is_closed() -> None:
+    """A session the client made is closed with it; a caller's is not."""
+    with CensusTrade(api_key=_KEY) as ct:
+        own = ct.session
+        closed: list[bool] = []
+        own.close = lambda: closed.append(True)  # type: ignore[method-assign]
+    assert closed == [True]
 
 
 @pytest.mark.parametrize(
@@ -169,8 +238,15 @@ def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
     """A requests exception carrying the URL is re-raised without the key."""
 
     class _Broken:
+        headers: dict[str, str] = {}  # ruff: ignore[mutable-class-default] - read only
+
         @staticmethod
-        def get(url: str, params: list[tuple[str, str]], timeout: float) -> None:  # ruff: ignore[unused-static-method-argument] - mirrors requests
+        def get(
+            url: str,
+            params: list[tuple[str, str]],
+            timeout: float,  # ruff: ignore[unused-static-method-argument] - mirrors requests
+            headers: dict[str, str],  # ruff: ignore[unused-static-method-argument] - mirrors requests
+        ) -> None:
             msg = f"failed: {url}?key={dict(params)['key']}"
             raise requests.ConnectionError(msg)
 
@@ -334,10 +410,12 @@ def test_redaction_masks_registered_key_outside_urls(
     assert "oops, key was ***" in caplog.text
 
 
-def test_short_keys_are_not_registered() -> None:
+def test_short_keys_are_not_registered(caplog: pytest.LogCaptureFixture) -> None:
     """A tiny key is not masked as plain text, which would mangle other words."""
     CensusTrade(api_key="k")
-    assert "k" not in _REDACT_FILTER.secrets
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        logging.getLogger("census_trade").debug("keep k and kilo as they are")
+    assert "keep k and kilo as they are" in caplog.text
 
 
 def test_get_data_and_writer_log_summaries(
