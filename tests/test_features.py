@@ -19,7 +19,10 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from census_trade import AsyncCensusTrade, CensusTrade, core
+from census_trade import AsyncCensusTrade, CensusTrade
+from census_trade.cli import _Cli
+from census_trade.client import _USER_AGENT
+from census_trade.incremental import _read_existing
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -249,16 +252,6 @@ def test_tidy_extra_dims_and_unknown_units() -> None:
     assert by_variable.loc["QTY_1_MO", "value"] == pytest.approx(3.0)
 
 
-def test_measure_units() -> None:
-    """Units follow the variable naming."""
-    assert core._measure_unit("GEN_CIF_MO") == "USD"
-    assert core._measure_unit("CAL_DUT_YR") == "USD"
-    assert core._measure_unit("AIR_WGT_MO") == "kg"
-    assert core._measure_unit("CON_QY2_MO") == "UNIT_QY2"
-    assert core._measure_unit("QTY_1_MO") == "UNIT_QY1"
-    assert core._measure_unit("OTHER_MO") is None
-
-
 def test_tidy_of_empty_answer() -> None:
     """No rows gives an empty tidy frame with the tidy columns."""
     ct = _client(response=_FakeResponse(204, ""))
@@ -448,7 +441,7 @@ def test_update_csv_keeps_na_code_as_text(tmp_path: Path, *, tidy: bool) -> None
     again = client.update_csv(path, "imports/hs", start="2024-01", tidy=tidy)
     assert again.empty
     assert path.read_bytes() == before
-    held = core._read_existing(path, again)
+    held = _read_existing(path, again)
     code, name = ("country_code", "country_name") if tidy else ("CTY_CODE", "CTY_NAME")
     assert "NA" in set(held[code])
     assert "NULL" in set(held[name])
@@ -457,19 +450,12 @@ def test_update_csv_keeps_na_code_as_text(tmp_path: Path, *, tidy: bool) -> None
     assert held["date"].dtype == "datetime64[ns]"
 
 
-def test_differs_blank_equals_missing() -> None:
-    """Blank and missing text compare equal either way round; values do not."""
-    fresh = pd.Series(["", None, "KG", "KG"], dtype=object)
-    prior = pd.Series([None, "", "KG", "T"], dtype=object)
-    assert core._differs(fresh, prior).tolist() == [False, False, False, True]
-
-
 def test_read_existing_empty_file(tmp_path: Path) -> None:
     """An empty file counts as nothing held."""
     path = tmp_path / "empty.csv"
     path.write_text("", encoding="utf-8")
     fresh = _client().get_data("imports/hs", start="2024-01")
-    assert core._read_existing(path, fresh).empty
+    assert _read_existing(path, fresh).empty
 
 
 # --------------------------------------------------------------------------- #
@@ -600,7 +586,7 @@ def test_async_owned_client_closed_and_user_agent(
     ct = run(main())
     assert created[0].is_closed
     assert ct._client is None
-    assert seen[0].headers["User-Agent"] == core._USER_AGENT
+    assert seen[0].headers["User-Agent"] == _USER_AGENT
     assert seen[0].url.params["key"] == _KEY
     assert _KEY not in repr(ct)
     assert repr(ct).startswith("AsyncCensusTrade(api_key=set")
@@ -682,9 +668,9 @@ def test_async_alias_and_httpx_redaction(caplog: pytest.LogCaptureFixture) -> No
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
-def _cli() -> core._Cli:
+def _cli() -> _Cli:
     """A CLI facade on the fake session."""
-    cli = core._Cli.__new__(core._Cli)
+    cli = _Cli.__new__(_Cli)
     cli._ct = _client()
     return cli
 

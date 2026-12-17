@@ -26,4 +26,6 @@ Helpers
 Command line
 ------------
 
-.. autofunction:: census_trade.main
+.. autofunction:: census_trade.cli.cli
+
+``census_trade.main`` is the same function under its earlier name.

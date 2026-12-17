@@ -2,8 +2,8 @@
 Public package interface for :mod:`census_trade`.
 
 This package wraps the U.S. Census Bureau international trade timeseries API.
-The implementation lives in :mod:`census_trade.core`; the names most callers need
-are re-exported here, so ``from census_trade import CensusTrade`` is enough.
+The client lives in :mod:`census_trade.client` and the command line in
+:mod:`census_trade.cli`; the names most callers need are re-exported here, so ``from census_trade import CensusTrade`` is enough.
 
 Exports:
     CensusTrade: The client for listing endpoints and variables and downloading
@@ -15,21 +15,20 @@ Exports:
     RateLimitError: Raised when a client is asked to go faster than that.
     add_freight_metrics: Adds freight and unit-value measures to import data.
     drop_aggregates: Keeps individual partner countries, dropping groupings.
-    main: Entry point for the ``python-fire`` command-line interface.
+    main: Entry point for the ``python-fire`` command-line interface (the same
+        function as :func:`census_trade.cli.cli`).
 """
 
 from __future__ import annotations
 
 from wrapkit.http import RateLimitError
 
-from census_trade.core import (
-    RATE_LIMIT,
-    AsyncCensusTrade,
-    CensusTrade,
-    add_freight_metrics,
-    drop_aggregates,
-    main,
-)
+from census_trade.cli import main
+from census_trade.client import RATE_LIMIT, AsyncCensusTrade, CensusTrade
+from census_trade.transforms import add_freight_metrics, drop_aggregates
+
+# Keep in sync with [project.version] in pyproject.toml and CITATION.cff.
+__version__ = "0.4.0"
 
 __all__ = [
     "RATE_LIMIT",

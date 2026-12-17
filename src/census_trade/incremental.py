@@ -1,0 +1,279 @@
+"""
+Incremental CSV updates: compare a fresh pull with an existing extract.
+
+Pure helpers with no HTTP: they pick the row key and compared columns, read
+the existing CSV, select new or revised rows and merge them in.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path  # Cross-platform filesystem paths for the outputs.
+from typing import TYPE_CHECKING
+
+import pandas as pd  # The core tabular data type used throughout the module.
+
+from census_trade.tidy import _is_label, _is_measure, _is_unit
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+# --------------------------------------------------------------------------- #
+# Incremental updates
+# --------------------------------------------------------------------------- #
+def _is_tidy(frame: pd.DataFrame) -> bool:
+    """
+    Tell whether a frame has the ``tidy=True`` shape.
+
+    Args:
+        frame (pd.DataFrame): A result.
+
+    Returns:
+        bool: ``True`` when it starts with ``date`` and ends with ``variable``,
+        ``value`` and ``unit``.
+    """
+    columns = [str(c) for c in frame.columns]
+    return columns[:1] == ["date"] and columns[-3:] == ["variable", "value", "unit"]
+
+
+def _row_key_columns(frame: pd.DataFrame) -> list[str]:
+    """
+    Return the columns that identify a row for an upsert.
+
+    Every column that is not a value, a unit or a label: in the default shape
+    that is ``time`` and the code columns (``CTY_CODE``, the commodity code,
+    ``COMM_LVL``, predicates), the parsed ``date`` being derived from ``time``;
+    in the tidy shape the dimension codes, ``variable`` and ``date``. Labels
+    (``CTY_NAME``, descriptions) are left out, so a renamed country does not
+    duplicate its rows.
+
+    Args:
+        frame (pd.DataFrame): A result.
+
+    Returns:
+        list[str]: The key columns.
+    """
+    if _is_tidy(frame):
+        return [
+            str(c)
+            for c in frame.columns
+            if str(c) not in {"value", "unit"} and not str(c).endswith("_name")
+        ]
+    return [
+        str(c)
+        for c in frame.columns
+        if str(c) != "date"
+        and not _is_measure(c)
+        and not _is_unit(c)
+        and not _is_label(c)
+    ]
+
+
+def _compared_columns(frame: pd.DataFrame) -> list[str]:
+    """
+    Return the columns whose change marks a row as revised.
+
+    Args:
+        frame (pd.DataFrame): A result.
+
+    Returns:
+        list[str]: ``value`` and ``unit`` in the tidy shape; the measures and
+        unit columns in the default one.
+    """
+    if _is_tidy(frame):
+        return ["value", "unit"]
+    return [str(c) for c in frame.columns if _is_measure(c) or _is_unit(c)]
+
+
+def _row_keys(frame: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
+    """
+    Render each row's key as one comparable string.
+
+    Codes are compared as text and dates as ISO timestamps, so a fresh pull
+    and a CSV round trip produce the same keys.
+
+    Args:
+        frame (pd.DataFrame): The rows.
+        columns (Sequence[str]): The key columns.
+
+    Returns:
+        pd.Series: One string per row, on ``frame``'s index.
+    """
+    key = pd.Series("", index=frame.index, dtype="string")
+    for column in columns:
+        if column not in frame.columns:
+            part = pd.Series("", index=frame.index, dtype="string")
+        elif column == "date":
+            when = pd.to_datetime(frame[column])
+            part = when.dt.strftime("%Y-%m-%dT%H:%M:%S").astype("string")
+        else:
+            part = frame[column].astype("string").str.strip()
+        # The unit separator cannot occur in a code, so keys cannot collide.
+        key = key + "\x1f" + part.fillna("")
+    return key
+
+
+def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
+    """
+    Compare two aligned columns, counting two missing values as equal.
+
+    In text columns a blank also equals a missing value: the API sends an
+    empty ``UNIT_QY1`` as ``""``, which reads back from the stored CSV as
+    missing.
+
+    Args:
+        fresh (pd.Series): The freshly fetched values.
+        prior (pd.Series): The stored values, on the same index.
+
+    Returns:
+        pd.Series: ``True`` where they differ.
+    """
+    numeric = pd.api.types.is_numeric_dtype
+    if numeric(fresh) or numeric(prior):
+        a = pd.to_numeric(fresh, errors="coerce").astype("float64")
+        b = pd.to_numeric(prior, errors="coerce").astype("float64")
+        return ~((a == b) | (a.isna() & b.isna()))
+    a_text = fresh.astype("string").fillna("")
+    b_text = prior.astype("string").fillna("")
+    return ~(a_text == b_text).astype(bool)
+
+
+def _check_unique_keys(fresh: pd.DataFrame) -> None:
+    """
+    Refuse a fetched frame whose rows do not each have their own key.
+
+    The upsert keys a row on its code columns (see :func:`_row_key_columns`).
+    A query whose variables leave out a code that tells its rows apart (the
+    commodity code on a query by level only, say) would have its rows merged
+    into one, so it is refused before anything is written.
+
+    Args:
+        fresh (pd.DataFrame): The rows just fetched.
+
+    Raises:
+        ValueError: If two rows share a key.
+    """
+    keys = _row_key_columns(fresh)
+    duplicated = _row_keys(fresh, keys).duplicated()
+    if duplicated.any():
+        msg = (
+            f"{int(duplicated.sum())} fetched rows share a key ({', '.join(keys)}) "
+            "with another row, so updating would merge them; request the code "
+            "variable that tells them apart (such as the endpoint's commodity code)"
+        )
+        raise ValueError(msg)
+
+
+def _select_new(
+    fresh: pd.DataFrame, existing: pd.DataFrame, *, include_revisions: bool = True
+) -> pd.DataFrame:
+    """
+    Return the rows of ``fresh`` that are new, or revised, versus ``existing``.
+
+    Args:
+        fresh (pd.DataFrame): The rows just fetched.
+        existing (pd.DataFrame): The rows already held.
+        include_revisions (bool): Also return rows whose key is held but whose
+            values changed.
+
+    Returns:
+        pd.DataFrame: The selected rows of ``fresh``, index reset.
+    """
+    if existing.empty:
+        return fresh.reset_index(drop=True)
+    keys = _row_key_columns(fresh)
+    fresh_keys = _row_keys(fresh, keys).to_numpy()
+    prior = existing.assign(_key=_row_keys(existing, keys).to_numpy())
+    prior = prior.drop_duplicates("_key", keep="last").set_index("_key")
+    held = pd.Series(fresh_keys).isin(prior.index).to_numpy()
+    selected = ~held
+    if include_revisions and held.any():
+        # Line the held rows up with the fresh ones (unmatched rows read NaN).
+        matched = prior.reindex(fresh_keys).reset_index(drop=True)
+        for column in _compared_columns(fresh):
+            if column in matched.columns:
+                change = _differs(fresh[column].reset_index(drop=True), matched[column])
+                selected |= held & change.to_numpy()
+    return fresh.loc[selected].reset_index(drop=True)
+
+
+def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
+    """
+    Read a CSV written by :meth:`CensusTrade.update_csv` with the right types.
+
+    Every column is read as text, so codes keep their leading zeros
+    (``CTY_CODE`` ``"0003"``, commodity ``"090111"``); then the measures (or
+    ``value``) become numbers and ``date`` is parsed.
+
+    Args:
+        path (Path): The CSV.
+        fresh (pd.DataFrame): The rows just fetched, for the shape.
+
+    Returns:
+        pd.DataFrame: The rows held; empty (with ``fresh``'s columns) if the
+        file is missing or empty.
+
+    Raises:
+        ValueError: If the file is in the other shape than ``fresh`` (a tidy
+            file updated without ``tidy=True``, or the reverse): merging the
+            two would collapse the stored rows and rewrite the file.
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return fresh.iloc[0:0]
+    stored_tidy = _is_tidy(pd.read_csv(path, nrows=0))
+    if stored_tidy != _is_tidy(fresh):
+        shape = "tidy" if stored_tidy else "default"
+        flag = "with" if stored_tidy else "without"
+        msg = f"{path} holds a {shape} extract; update it {flag} tidy=True"
+        raise ValueError(msg)
+    # Only a blank cell is missing, so codes such as "NA" or "NULL" stay text.
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+    for column in frame.columns:
+        if _is_measure(column) or column == "value":
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    if "date" in frame.columns:
+        frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ns]")
+    return frame
+
+
+def _coerce_existing(
+    existing: pd.DataFrame | str | Path, fresh: pd.DataFrame
+) -> pd.DataFrame:
+    """
+    Normalise what is already held (a frame or a CSV path) into a frame.
+
+    Args:
+        existing (pd.DataFrame | str | Path): The prior rows or a CSV path.
+        fresh (pd.DataFrame): The rows just fetched, for the shape.
+
+    Returns:
+        pd.DataFrame: A copy of the prior rows.
+    """
+    if isinstance(existing, (str, Path)):
+        return _read_existing(Path(existing), fresh)
+    return existing.copy()
+
+
+def _upsert(existing: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
+    """
+    Merge fresh rows over held ones: a revised key takes the fresh row.
+
+    Rows held but absent from ``fresh`` are kept, so history survives a
+    narrower pull. The result is sorted like :meth:`CensusTrade.get_data`'s
+    (by date and partner) or, in the tidy shape, by the dimensions and date.
+
+    Args:
+        existing (pd.DataFrame): The rows held.
+        fresh (pd.DataFrame): The rows just fetched.
+
+    Returns:
+        pd.DataFrame: The combined rows, index reset.
+    """
+    keys = _row_key_columns(fresh)
+    frames = [frame for frame in (existing, fresh) if not frame.empty]
+    combined = pd.concat(frames, ignore_index=True)
+    combined = combined.loc[~_row_keys(combined, keys).duplicated(keep="last")]
+    order = ["date", *keys] if "date" in combined.columns else keys
+    if _is_tidy(fresh):
+        order = [*(k for k in keys if k != "date"), "date"]
+    return combined.sort_values(order, kind="stable").reset_index(drop=True)

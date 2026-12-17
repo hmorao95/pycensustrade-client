@@ -19,7 +19,8 @@ import pytest
 import requests
 import wrapkit.http
 
-from census_trade import AsyncCensusTrade, CensusTrade, RateLimitError, core
+from census_trade import AsyncCensusTrade, CensusTrade, RateLimitError
+from census_trade.client import RATE_LIMIT, _retry_policy
 
 _KEY = "SECRET-RETRY-KEY-456"
 _ROWS = [["GEN_VAL_MO", "time"], ["100", "2024-01"]]
@@ -289,7 +290,7 @@ def test_every_attempt_is_throttled(
 
 def test_retry_wait_backoff_and_jitter() -> None:
     """Unpatched: about 1, 2, 4, 8s (within the jitter), capped at 30s."""
-    policy = core._retry_policy(4)
+    policy = _retry_policy(4)
     assert policy.max_retries == 4
     assert policy.statuses == frozenset({429, 500, 502, 503, 504})
     for attempt, base in enumerate([1.0, 2.0, 4.0, 8.0, 16.0], start=1):
@@ -406,11 +407,11 @@ def test_async_every_attempt_is_throttled(
 # --------------------------------------------------------------------------- #
 def test_rate_limit_constant(provider_limit: object) -> None:
     """One request per second, stated as the client's own choice."""
-    assert core.RATE_LIMIT.requests_per_second == pytest.approx(1.0)
-    assert core.RATE_LIMIT.interval == pytest.approx(1.0)
-    assert core.RATE_LIMIT.per_day is None
-    assert "no published limit" in core.RATE_LIMIT.source
-    assert "read 2026-12-05" in core.RATE_LIMIT.source
+    assert RATE_LIMIT.requests_per_second == pytest.approx(1.0)
+    assert RATE_LIMIT.interval == pytest.approx(1.0)
+    assert RATE_LIMIT.per_day is None
+    assert "no published limit" in RATE_LIMIT.source
+    assert "read 2026-12-05" in RATE_LIMIT.source
 
 
 @pytest.mark.parametrize("rate", [None, 0, 1.0])

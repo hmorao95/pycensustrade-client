@@ -1,14 +1,6 @@
-"""
-Module entry point enabling ``python -m census_trade``.
+"""Run the ``census-trade`` command line with ``python -m census_trade``."""
 
-Running the package as a module delegates to :func:`census_trade.core.main`,
-which launches the Fire-generated command-line interface, like the
-``census-trade`` console script.
-"""
-
-from __future__ import annotations
-
-from census_trade.core import main
+from census_trade.cli import cli
 
 if __name__ == "__main__":
-    main()
+    cli()

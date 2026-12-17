@@ -1,5 +1,5 @@
 """
-Shared pytest fixtures for the whole suite.
+Shared pytest fixtures, and the fake session the module tests share.
 
 The autouse :func:`request_limit` fixture gives each test a fresh throttle
 budget and, unless the test asks for :func:`provider_limit`, lifts the
@@ -9,11 +9,20 @@ check the ceiling request ``provider_limit`` and keep the real one.
 
 from __future__ import annotations
 
+import json
+import logging
+from typing import TYPE_CHECKING
+
 import pytest
 import wrapkit.http
 from wrapkit.http import RateLimit
 
-from census_trade import core
+from census_trade import CensusTrade
+from census_trade.cli import _CLI_HANDLER_FLAG
+from census_trade.client import _BASE_URL, RATE_LIMIT
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +34,8 @@ def request_limit(
 
     Throttles that share a key share one request history for the whole
     process, so a test would otherwise wait on a request made by the previous
-    one. Unless the test requests :func:`provider_limit`, ``core.RATE_LIMIT``
+    one. Unless the test requests :func:`provider_limit`,
+    ``census_trade.client.RATE_LIMIT``
     is replaced by an empty limit, so a client built with
     ``requests_per_second=None`` does not throttle at all.
 
@@ -36,7 +46,7 @@ def request_limit(
     """
     monkeypatch.setattr(wrapkit.http, "_SHARED", {})
     if "provider_limit" not in request.fixturenames:
-        monkeypatch.setattr(core, "RATE_LIMIT", RateLimit(source="tests"))
+        monkeypatch.setattr("census_trade.client.RATE_LIMIT", RateLimit(source="tests"))
 
 
 @pytest.fixture
@@ -45,6 +55,137 @@ def provider_limit() -> RateLimit:
     Keep the client's real request limit for this test.
 
     Returns:
-        RateLimit: :data:`census_trade.core.RATE_LIMIT`, unpatched.
+        RateLimit: :data:`census_trade.RATE_LIMIT`, unpatched.
     """
-    return core.RATE_LIMIT
+    return RATE_LIMIT
+
+
+_KEY = "SECRET-TEST-KEY-123"
+
+# Two months of coffee imports: one partner country, a regional group and the
+# all-country total, as strings (the API returns every value as a string).
+_HEADER = [
+    "CTY_CODE",
+    "CTY_NAME",
+    "GEN_VAL_MO",
+    "VES_VAL_MO",
+    "VES_CHA_MO",
+    "VES_WGT_MO",
+    "CNT_VAL_MO",
+    "CNT_CHA_MO",
+    "CNT_WGT_MO",
+    "I_COMMODITY",
+    "COMM_LVL",
+    "I_COMMODITY",
+    "time",
+]
+
+
+def _row(code: str, name: str, month: str, value: int) -> list[str]:
+    """Return one payload row with consistent values, charges and weights."""
+    return [
+        code,
+        name,
+        str(value),
+        str(value),
+        str(value // 50),
+        str(value // 5),
+        str(value // 2),
+        str(value // 100),
+        str(value // 10),
+        "090111",
+        "HS6",
+        "090111",
+        month,
+    ]
+
+
+_ROWS_2023 = [
+    _HEADER,
+    _row("5520", "VIETNAM", "2023-12", 1000),
+    _row("0003", "EUROPEAN UNION", "2023-12", 50),
+    _row("-", "TOTAL FOR ALL COUNTRIES", "2023-12", 2000),
+]
+_ROWS_2024 = [
+    _HEADER,
+    _row("5520", "VIETNAM", "2024-01", 2000),
+    _row("1XXX", "NORTH AMERICA", "2024-01", 10),
+]
+_VARIABLES = {
+    "variables": {
+        "GEN_VAL_MO": {"label": "General imports value", "predicateType": "int"},
+        "CTY_CODE": {"label": "Country code", "predicateType": "string"},
+        "for": {"label": "Census API FIPS 'for' clause", "predicateOnly": True},
+    }
+}
+
+
+class _FakeResponse:
+    """Minimal stand-in for :class:`requests.Response`."""
+
+    def __init__(self, status: int, body: object) -> None:
+        """Store a status code and a body (JSON-serialisable or raw text)."""
+        self.status_code = status
+        self.text = body if isinstance(body, str) else json.dumps(body)
+
+    def json(self) -> object:
+        """Decode the body like ``requests`` does."""
+        return json.loads(self.text)
+
+
+class _FakeSession:
+    """Serve canned responses keyed by path and record every request."""
+
+    def __init__(self, routes: dict[tuple[str, str], _FakeResponse]) -> None:
+        """Keep the routing table: (path, time predicate) -> response."""
+        self.routes = routes
+        self.calls: list[tuple[str, list[tuple[str, str]]]] = []
+
+    def get(
+        self,
+        url: str,
+        params: list[tuple[str, str]],
+        timeout: float,  # ruff: ignore[unused-method-argument] - mirrors requests
+    ) -> _FakeResponse:
+        """Return the canned response for a URL and its ``time`` predicate."""
+        path = url.removeprefix(_BASE_URL)
+        self.calls.append((path, params))
+        span = dict(params).get("time", "")
+        return self.routes.get(
+            (path, span), self.routes.get((path, "*"), _FakeResponse(204, ""))
+        )
+
+
+def _client(
+    routes: dict[tuple[str, str], _FakeResponse],
+) -> tuple[CensusTrade, _FakeSession]:
+    """Build a client wired to a fake session (no throttle)."""
+    session = _FakeSession(routes)
+    ct = CensusTrade(
+        api_key=_KEY,
+        requests_per_second=None,
+        session=session,  # type: ignore[arg-type]
+    )
+    return ct, session
+
+
+_DATA_ROUTES = {
+    ("imports/hs", "from 2023-12 to 2023-12"): _FakeResponse(200, _ROWS_2023),
+    ("imports/hs", "from 2024-01 to 2024-01"): _FakeResponse(200, _ROWS_2024),
+    ("imports/hs/variables.json", "*"): _FakeResponse(200, _VARIABLES),
+}
+
+
+# --------------------------------------------------------------------------- #
+# Logging
+# --------------------------------------------------------------------------- #
+@pytest.fixture(autouse=True)
+def _reset_package_logger() -> Iterator[None]:
+    """Undo any CLI logging setup a test made, so tests stay independent."""
+    yield
+    log = logging.getLogger("census_trade")
+    for handler in list(log.handlers):
+        if getattr(handler, _CLI_HANDLER_FLAG, False):
+            log.removeHandler(handler)
+            handler.close()
+    log.setLevel(logging.NOTSET)

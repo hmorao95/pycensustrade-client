@@ -2,11 +2,13 @@
 
 [![PyPI](https://img.shields.io/pypi/v/census-trade-client.svg)](https://pypi.org/project/census-trade-client/)
 [![CI](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml)
+[![Docs](https://github.com/hmorao95/census-trade-client/actions/workflows/docs.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/docs.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](https://img.shields.io/badge/mypy-checked-2a6db2.svg)](https://mypy-lang.org/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
+[![zizmor](https://img.shields.io/badge/%F0%9F%8C%88-zizmor-white?labelColor=white)](https://zizmor.sh/)
 [![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange.svg)](https://keepachangelog.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
@@ -314,6 +316,62 @@ in `docs/`. Build it locally with
 `docs/_build/html/index.html`. CI builds it on every push and pull request and
 keeps the HTML as a downloadable `docs-html` artifact of the run; it is not
 deployed.
+
+## Layout
+
+<!-- docs-layout-start -->
+
+The package follows the [layout shared by every wrapkit-based
+wrapper](https://github.com/hmorao95/wrapkit#wrapper-layout): `client.py` is
+the only module that makes HTTP requests and `cli.py` holds the command line
+and its entry point `census_trade.cli:cli`.
+
+```text
+src/census_trade/
+  __init__.py          Public package interface for `census_trade`.
+  __main__.py          Run the `census-trade` command line with
+                       `python -m census_trade`.
+  cli.py               Command-line interface for `census_trade`, powered by
+                       python-fire.
+  client.py            Client and helpers for the U.S. Census Bureau
+                       international trade API.
+  endpoints.py         The supported Census trade endpoints and the predicate
+                       each one filters on.
+  incremental.py       Incremental CSV updates: compare a fresh pull with an
+                       existing extract.
+  parsing.py           Turn the API's array-of-arrays payload into typed pandas
+                       (or polars) frames.
+  periods.py           Month parsing and the yearly split of a `time` range.
+  tidy.py              The tidy (`tidy=True`) shape: one row per date,
+                       dimensions and measure.
+  transforms.py        Public helpers that reshape a downloaded frame.
+tests/
+  __init__.py          Tests for the `census_trade` package.
+  conftest.py          Shared pytest fixtures, and the fake session the module
+                       tests share.
+  test_cli.py          Tests for `census_trade.cli`: the Fire commands, code
+                       arguments and CLI logging.
+  test_client.py       Tests for `census_trade.client`: the sync client, key
+                       handling and logging.
+  test_features.py     Tests for tidy output, polars, incremental updates,
+                       Parquet and the async client.
+  test_incremental.py  Tests for `census_trade.incremental`: comparing a fresh
+                       pull with an extract.
+  test_init.py         Tests for the `census_trade` package surface and its
+                       version metadata.
+  test_parsing.py      Tests for `census_trade.parsing`: turning the payload
+                       into a frame.
+  test_periods.py      Tests for `census_trade.periods`: month parsing and the
+                       yearly split.
+  test_retries.py      Tests for the retry policy of `CensusTrade` and
+                       `AsyncCensusTrade`.
+  test_tidy.py         Tests for `census_trade.tidy`: the tidy shape's helpers.
+  test_transforms.py   Tests for `census_trade.transforms`: `drop_aggregates`
+                       and `add_freight_metrics`.
+docs/                  Sphinx site.
+```
+
+<!-- docs-layout-end -->
 
 ## Development
 

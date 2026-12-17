@@ -14,9 +14,23 @@ and a python-fire CLI.
 
 Layout:
 
-- `src/census_trade/`: the package (`core.py` is the whole implementation;
-  `__init__.py` re-exports; `__main__.py` enables `python -m`).
-- `tests/`: network-mocked pytest suite (no API calls).
+- `src/census_trade/`: the package.
+  - `client.py`: `CensusTrade`, `AsyncCensusTrade`, `RATE_LIMIT`, key
+    redaction and retries; the only module that makes HTTP requests.
+  - `endpoints.py`: the supported endpoints and their code predicates.
+  - `periods.py`: month parsing and the yearly split of a time range.
+  - `parsing.py`: payload rows to typed frames, and polars conversion.
+  - `transforms.py`: `drop_aggregates` and `add_freight_metrics`.
+  - `tidy.py`: the tidy (`tidy=True`) shape.
+  - `incremental.py`: the incremental CSV update helpers.
+  - `cli.py`: the Fire CLI (`_Cli`, and `cli`, the console script's entry;
+    `main` is the same function under its earlier name).
+  - `__init__.py` re-exports and defines `__version__`; `__main__.py` enables
+    `python -m census_trade`.
+- `tests/`: network-mocked pytest suite (no API calls): `conftest.py` holds
+  the shared fixtures and fake session, then one `test_<module>.py` per
+  module, plus `test_features.py` (tidy, polars, incremental updates, async
+  client) and `test_retries.py` (retries and the request limit).
 - `outputs/`: default destination for CLI extracts (contents gitignored).
 - `docs/`: Sphinx site (MyST Markdown pages, autodoc API reference); built by
   `.github/workflows/docs.yml` on every push and PR, uploaded as an artifact,
@@ -150,7 +164,7 @@ codespell back to the versions in `uv.lock` if it moved them past those.
 ## Tests
 
 - Never hit the network. Stub `session.get` with the fake session in
-  `tests/test_census_trade.py` (`_FakeSession`, `_client`).
+  `tests/conftest.py` (`_FakeSession`, `_client`).
 - CLI tests drive fire directly: `fire.Fire(cli, command=[...])`.
 - Add tests for every new behavior; keep coverage healthy.
 
@@ -178,14 +192,14 @@ Bureau's terms forbid redistributing is committed or shipped in the package.
 - **Releasing** (SemVer): after merging to `main`,
   1. move the `[Unreleased]` changelog items under a new `## [X.Y.Z] - <date>`
      section and update the compare links at the bottom;
-  2. bump the version in **`pyproject.toml`**, **`CITATION.cff`**, the README
-     citation line, and **`uv.lock`** (`uv lock`);
+  2. bump the version in **`pyproject.toml`**, **`CITATION.cff`**,
+     **`src/census_trade/__init__.py`** (`__version__`), the README citation line, and **`uv.lock`** (`uv lock`);
   3. commit, push, wait for CI;
   4. `git tag -a vX.Y.Z` and `gh release create vX.Y.Z`.
 - Publishing: a published GitHub release runs
   `.github/workflows/publish.yml` (`uv build` + `uv publish` via PyPI Trusted
-  Publishing, no token), after checking that the tag, `pyproject.toml` and
-  `CITATION.cff` versions agree. It can also be run by hand. The PyPI
+  Publishing, no token), after checking that the tag, `pyproject.toml`,
+  `CITATION.cff` and `__version__` versions agree. It can also be run by hand. The PyPI
   distribution is `census-trade-client`; wrapkit comes from PyPI. A Trusted Publisher and the
   `pypi` environment must exist before the first release.
 - Workflow actions are pinned to commit SHAs (with the tag in a comment), and

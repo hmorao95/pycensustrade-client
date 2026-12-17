@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Require wrapkit 0.6 (`wrapkit>=0.6,<0.7`), whose `write_frame`
   refuses Excel output to a `.xls` name instead of writing an `.xlsx`
   workbook under it.
+- Code moved to the standard wrapper layout: `census_trade/core.py` is split
+  into `client.py` (both clients, key redaction, retries and every HTTP
+  request), `endpoints.py`, `periods.py`, `parsing.py`, `transforms.py`
+  (`drop_aggregates`, `add_freight_metrics`), `tidy.py`, `incremental.py` and
+  `cli.py` (the Fire CLI). The console script now targets
+  `census_trade.cli:cli`; `census_trade.main` is the same function. The
+  package now also defines `__version__`. Public imports from `census_trade`
+  and the `census-trade` command are unchanged.
 - Renamed to `census-trade-client` (was `census-trade-api`): the PyPI distribution and the repository (and the console command, where it carried the old name). The import package is unchanged.
 - Published to PyPI as `census-trade-client`; wrapkit now comes from PyPI
   (`wrapkit>=0.5,<0.6`).
