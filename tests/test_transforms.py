@@ -1,24 +1,24 @@
-"""Tests for :mod:`census_trade.transforms`: ``drop_aggregates`` and ``add_freight_metrics``."""
+"""This module tests :mod:`census_trade.transforms`: ``drop_aggregates`` and ``add_freight_metrics``."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
-import pandas as pd
-import pytest
+import pandas as pd  # For the input frames
+import pytest  # For approx and raises
 
-from census_trade import add_freight_metrics, drop_aggregates
-from tests.conftest import _DATA_ROUTES, _client
+from census_trade import add_freight_metrics, drop_aggregates  # For the transforms
+from tests.conftest import _DATA_ROUTES, _client  # For a client on the fake API
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from pathlib import Path  # For the temporary path type
 
 
 # --------------------------------------------------------------------------- #
 # Transformations
 # --------------------------------------------------------------------------- #
 def test_drop_aggregates() -> None:
-    """Totals, groupings and lettered regions are dropped; countries kept."""
+    """This function checks that totals, groupings and lettered regions are dropped; countries kept."""
     frame = pd.DataFrame({"CTY_CODE": ["-", "0003", "1XXX", "1220", "5520"]})
     assert list(drop_aggregates(frame)["CTY_CODE"]) == ["1220", "5520"]
     with pytest.raises(KeyError, match="CTY_CODE"):
@@ -26,7 +26,7 @@ def test_drop_aggregates() -> None:
 
 
 def test_add_freight_metrics(tmp_path: Path) -> None:
-    """Freight measures are computed, with NaN where weight is zero."""
+    """This function checks that freight measures are computed, with NaN where weight is zero."""
     ct, _ = _client(_DATA_ROUTES)
     frame = add_freight_metrics(ct.get_data("imports/hs", start="2024-01"))
     viet = frame[frame["CTY_CODE"] == "5520"].iloc[0]

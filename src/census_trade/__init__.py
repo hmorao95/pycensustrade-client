@@ -1,5 +1,5 @@
 """
-Public package interface for :mod:`census_trade`.
+This module defines the public package interface for :mod:`census_trade`.
 
 This package wraps the U.S. Census Bureau international trade timeseries API.
 The client lives in :mod:`census_trade.client` and the command line in
@@ -19,13 +19,20 @@ Exports:
         function as :func:`census_trade.cli.cli`).
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from wrapkit.http import RateLimitError
+from wrapkit.http import RateLimitError  # For re-exporting the rate-limit error
 
-from census_trade.cli import main
-from census_trade.client import RATE_LIMIT, AsyncCensusTrade, CensusTrade
-from census_trade.transforms import add_freight_metrics, drop_aggregates
+from census_trade.cli import main  # For re-exporting the CLI entry point
+from census_trade.client import (
+    RATE_LIMIT,  # For re-exporting the request limit
+    AsyncCensusTrade,  # For re-exporting the async client
+    CensusTrade,  # For re-exporting the sync client
+)
+from census_trade.transforms import (
+    add_freight_metrics,  # For re-exporting the freight measures
+    drop_aggregates,  # For re-exporting the aggregate filter
+)
 
 # Keep in sync with [project.version] in pyproject.toml and CITATION.cff.
 __version__ = "0.4.0"

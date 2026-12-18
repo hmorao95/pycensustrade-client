@@ -1,12 +1,12 @@
-"""Tests for :mod:`census_trade.tidy`: the tidy shape's helpers."""
+"""This module tests :mod:`census_trade.tidy`: the tidy shape's helpers."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from census_trade.tidy import _measure_unit
+from census_trade.tidy import _measure_unit  # For the unit lookup under test
 
 
 def test_measure_units() -> None:
-    """Units follow the variable naming."""
+    """This function checks that units follow the variable naming."""
     assert _measure_unit("GEN_CIF_MO") == "USD"
     assert _measure_unit("CAL_DUT_YR") == "USD"
     assert _measure_unit("AIR_WGT_MO") == "kg"

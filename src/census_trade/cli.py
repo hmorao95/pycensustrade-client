@@ -1,22 +1,22 @@
-"""Command-line interface for :mod:`census_trade`, powered by python-fire."""
+"""This module provides the command-line interface for :mod:`census_trade`, powered by python-fire."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import sys  # Reads the CLI's command-line arguments.
-from typing import Any
+import sys  # For the command-line arguments
+from typing import Any  # For the keyword arguments passed through to the client
 
 from wrapkit.cli import (  # Shared python-fire helpers.
-    resolve_out,
-    run,
-    set_parse_fns,
+    resolve_out,  # For routing bare filenames into outputs/
+    run,  # For running a Fire command with error handling
+    set_parse_fns,  # For keeping code arguments as text
 )
 from wrapkit.log import (  # Shared logging and key redaction.
-    LOG_LEVELS,
-    PlainFormatter,
-    configure_logging,
+    LOG_LEVELS,  # For the accepted log level names
+    PlainFormatter,  # For the plain log-file formatter
+    configure_logging,  # For attaching the CLI's log handlers
 )
 
-from census_trade.client import CensusTrade, _log
+from census_trade.client import CensusTrade, _log  # For the client and its logger
 
 # Levels accepted by the CLI's ``--log-level`` flag.
 _LOG_LEVELS = LOG_LEVELS
@@ -31,7 +31,7 @@ _PlainFormatter = PlainFormatter
 
 def _configure_logging(level: str = "WARNING", log_file: str | None = None) -> None:
     """
-    Attach the CLI's console (and optional file) handlers to the package logger.
+    This function attaches the CLI's console (and optional file) handlers to the package logger.
 
     Only the command line calls this; the library itself never configures
     logging. The console handler writes colored records to stderr, so stdout
@@ -52,7 +52,7 @@ def _configure_logging(level: str = "WARNING", log_file: str | None = None) -> N
 
 class _Cli:
     """
-    Command-line facade over :class:`CensusTrade`.
+    This class is a command-line facade over :class:`CensusTrade`.
 
     python-fire turns each method into a subcommand and each parameter into a
     flag. Methods return display-ready text, because Fire would otherwise print a
@@ -68,7 +68,7 @@ class _Cli:
         log_file: str | None = None,
     ) -> None:
         """
-        Set up CLI logging and the default client.
+        This method sets up CLI logging and the default client.
 
         Tests replace ``_ct`` with a mocked client.
 
@@ -84,7 +84,7 @@ class _Cli:
 
     def endpoints(self) -> str:
         """
-        Print the supported endpoints.
+        This method prints the supported endpoints.
 
         Returns:
             str: The endpoints rendered as text.
@@ -93,7 +93,7 @@ class _Cli:
 
     def variables(self, endpoint: str) -> str:
         """
-        Print an endpoint's variables.
+        This method prints an endpoint's variables.
 
         Args:
             endpoint (str): An endpoint such as ``imports/hs``.
@@ -106,7 +106,7 @@ class _Cli:
     @staticmethod
     def _resolve_out(path: str) -> str:
         """
-        Route a bare filename into the ``outputs/`` folder.
+        This method routes a bare filename into the ``outputs/`` folder.
 
         Args:
             path (str): The destination path given on the command line.
@@ -129,7 +129,7 @@ class _Cli:
         tidy: bool = False,
     ) -> str:
         """
-        Fetch rows and print them.
+        This method fetches rows and prints them.
 
         Args:
             endpoint (str): An endpoint such as ``imports/hs``.
@@ -162,7 +162,7 @@ class _Cli:
 
     def _write(self, writer: str, path: str, endpoint: str, **kwargs: Any) -> str:
         """
-        Call one of the client's writers and report what was written.
+        This method calls one of the client's writers and reports what was written.
 
         Args:
             writer (str): Name of the writer method, e.g. ``to_csv``.
@@ -194,7 +194,7 @@ class _Cli:
         tidy: bool = False,
     ) -> str:
         """
-        Fetch rows and write them to CSV.
+        This method fetches rows and writes them to CSV.
 
         Args:
             path (str): Destination file (a bare name goes to ``outputs/``).
@@ -241,7 +241,7 @@ class _Cli:
         tidy: bool = False,
     ) -> str:
         """
-        Fetch rows and write them to Parquet.
+        This method fetches rows and writes them to Parquet.
 
         Args:
             path (str): Destination file (a bare name goes to ``outputs/``).
@@ -288,7 +288,7 @@ class _Cli:
         tidy: bool = False,
     ) -> str:
         """
-        Create or update a CSV with new and revised rows (upsert on the row key).
+        This method creates or updates a CSV with new and revised rows (upsert on the row key).
 
         Args:
             path (str): The CSV (a bare name goes to ``outputs/``).
@@ -332,7 +332,7 @@ _CODE_PARAMS = ("commodity", "country")
 
 def _code_text(value: str) -> str:
     """
-    Return a code argument as typed, minus one pair of enclosing quotes.
+    This function returns a code argument as typed, minus one pair of enclosing quotes.
 
     This is the python-fire parse function for code parameters. Fire's own
     parser would turn the text into a Python literal; this keeps it as text. The
@@ -352,7 +352,7 @@ def _code_text(value: str) -> str:
 
 def _keep_codes_as_text() -> None:
     """
-    Make the CLI pass code arguments on exactly as typed.
+    This function makes the CLI pass code arguments on exactly as typed.
 
     Registers :func:`_code_text` as python-fire's parse function for each
     parameter in :data:`_CODE_PARAMS`, on every command that takes one, so Fire
@@ -373,7 +373,7 @@ _BOOL_FLAGS = ("tidy", "countries_only")
 
 def cli() -> None:
     """
-    Run the Fire-generated command-line interface.
+    This function runs the Fire-generated command-line interface.
 
     This is the ``census-trade`` console script's entry point. It returns
     ``None``, so a successful command exits 0.

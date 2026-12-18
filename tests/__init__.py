@@ -1,1 +1,1 @@
-"""Tests for the :mod:`census_trade` package."""
+"""This module tests the :mod:`census_trade` package."""

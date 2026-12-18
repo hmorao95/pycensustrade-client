@@ -1,17 +1,17 @@
-"""Tests for :mod:`census_trade.periods`: month parsing and the yearly split."""
+"""This module tests :mod:`census_trade.periods`: month parsing and the yearly split."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import pytest
+import pytest  # For parametrisation and raises
 
-from census_trade.periods import _month, _time_chunks
+from census_trade.periods import _month, _time_chunks  # For the parser and yearly split
 
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
 def test_time_chunks_split_by_calendar_year() -> None:
-    """A range is split at year boundaries; one month gives one chunk."""
+    """This function checks that a range is split at year boundaries; one month gives one chunk."""
     assert _time_chunks("2023-11", "2025-02") == [
         "from 2023-11 to 2023-12",
         "from 2024-01 to 2024-12",
@@ -21,7 +21,7 @@ def test_time_chunks_split_by_calendar_year() -> None:
 
 
 def test_time_chunks_reject_bad_input() -> None:
-    """Reversed ranges and malformed months fail loudly."""
+    """This function checks that reversed ranges and malformed months fail loudly."""
     with pytest.raises(ValueError, match="before start"):
         _time_chunks("2024-05", "2024-01")
     with pytest.raises(ValueError, match="YYYY-MM"):
@@ -46,12 +46,12 @@ def test_time_chunks_reject_bad_input() -> None:
 def test_time_chunks_bounds_are_whole_periods(
     start: str | int, end: str | int, expected: list[str]
 ) -> None:
-    """Coarse bounds start at the period's first month and end at its last."""
+    """This function checks that coarse bounds start at the period's first month and end at its last."""
     assert _time_chunks(start, end) == expected
 
 
 @pytest.mark.parametrize("value", ["2024-13", "2024-Q5", "24", "2024-03-15", True])
 def test_month_rejects_other_formats(value: str | bool) -> None:
-    """Days, bad months/quarters and booleans are not accepted as bounds."""
+    """This function checks that days, bad months/quarters and booleans are not accepted as bounds."""
     with pytest.raises(ValueError, match="YYYY-MM"):
         _month(value)

@@ -1,18 +1,18 @@
 """
-Turn the API's array-of-arrays payload into typed pandas (or polars) frames.
+This module turns the API's array-of-arrays payload into typed pandas (or polars) frames.
 
 Pure helpers with no HTTP.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
-import pandas as pd  # The core tabular data type used throughout the module.
-from wrapkit.frames import as_polars  # Lazy polars conversion.
+import pandas as pd  # For building typed frames
+from wrapkit.frames import as_polars  # For the lazy polars conversion
 
 if TYPE_CHECKING:
-    import polars as pl
+    import polars as pl  # For the polars return type
 
 
 # Numeric fields end in one of these suffixes (monthly and year-to-date values).
@@ -24,7 +24,7 @@ _DIST_NAME = "census-trade-client"
 
 def _rows_to_frame(rows: list[list[str]]) -> pd.DataFrame:
     """
-    Turn the API's array-of-arrays payload into a DataFrame.
+    This function turns the API's array-of-arrays payload into a DataFrame.
 
     The first row is the header. A variable that is both requested and used as a
     predicate (for example ``I_COMMODITY``) appears twice; the duplicate column
@@ -44,7 +44,7 @@ def _rows_to_frame(rows: list[list[str]]) -> pd.DataFrame:
 
 def _tidy(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Convert numeric columns and add a parsed ``date`` column.
+    This function converts numeric columns and adds a parsed ``date`` column.
 
     Columns ending in ``_MO`` or ``_YR`` become numbers (non-numeric markers
     become ``NaN``); the ``time`` label (``YYYY-MM``) is parsed into a ``date``
@@ -71,7 +71,7 @@ def _tidy(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _as_polars(frame: pd.DataFrame) -> pl.DataFrame:
     """
-    Convert a result to a polars DataFrame (``as_polars=True``).
+    This function converts a result to a polars DataFrame (``as_polars=True``).
 
     polars is an optional extra, imported only when asked for; without it, the
     ``ImportError`` names the ``polars`` extra to install.

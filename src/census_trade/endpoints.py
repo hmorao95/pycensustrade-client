@@ -1,6 +1,6 @@
-"""The supported Census trade endpoints and the predicate each one filters on."""
+"""This module lists the supported Census trade endpoints and the predicate each one filters on."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
 # The supported endpoints: the predicate that holds the classification code, and
 # a one-line description. The commodity convenience argument of get_data maps to

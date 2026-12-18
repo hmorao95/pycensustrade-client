@@ -1,5 +1,5 @@
 """
-Shared pytest fixtures, and the fake session the module tests share.
+This module provides shared pytest fixtures, and the fake session the module tests share.
 
 The autouse :func:`request_limit` fixture gives each test a fresh throttle
 budget (wrapkit's ``wrapkit_fresh_throttles``) and, unless the test asks for
@@ -8,21 +8,21 @@ the suite does not sleep; tests that check the ceiling request
 ``provider_limit`` and keep the real one.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import json
-import logging
-from typing import TYPE_CHECKING
+import json  # For encoding and decoding fake bodies
+import logging  # For resetting the package logger
+from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
-import pytest
-from wrapkit.http import RateLimit
+import pytest  # For fixtures and monkeypatching
+from wrapkit.http import RateLimit  # For a throttle limit with no ceiling
 
-from census_trade import AsyncCensusTrade, CensusTrade
-from census_trade.cli import _CLI_HANDLER_FLAG
-from census_trade.client import _BASE_URL, RATE_LIMIT
+from census_trade import AsyncCensusTrade, CensusTrade  # For both clients' rate limits
+from census_trade.cli import _CLI_HANDLER_FLAG  # For spotting the CLI's own handlers
+from census_trade.client import _BASE_URL, RATE_LIMIT  # For the base URL and real limit
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator  # For the logger fixture's return type
 
 # wrapkit's fixtures: a fresh throttle history and a temporary daily ledger.
 pytest_plugins = ["wrapkit.testing"]
@@ -35,7 +35,7 @@ def request_limit(
     wrapkit_fresh_throttles: None,
 ) -> None:
     """
-    Start every test with a fresh throttle budget and, usually, no ceiling.
+    This function starts every test with a fresh throttle budget and, usually, no ceiling.
 
     Throttles that share a key share one request history for the whole
     process, so a test would otherwise wait on a request made by the previous
@@ -59,7 +59,7 @@ def request_limit(
 @pytest.fixture
 def provider_limit() -> RateLimit:
     """
-    Keep the client's real request limit for this test.
+    This function keeps the client's real request limit for this test.
 
     Returns:
         RateLimit: :data:`census_trade.RATE_LIMIT`, unpatched.
@@ -89,7 +89,7 @@ _HEADER = [
 
 
 def _row(code: str, name: str, month: str, value: int) -> list[str]:
-    """Return one payload row with consistent values, charges and weights."""
+    """This function returns one payload row with consistent values, charges and weights."""
     return [
         code,
         name,
@@ -128,23 +128,23 @@ _VARIABLES = {
 
 
 class _FakeResponse:
-    """Minimal stand-in for :class:`requests.Response`."""
+    """This class is a minimal stand-in for :class:`requests.Response`."""
 
     def __init__(self, status: int, body: object) -> None:
-        """Store a status code and a body (JSON-serialisable or raw text)."""
+        """This method stores a status code and a body (JSON-serialisable or raw text)."""
         self.status_code = status
         self.text = body if isinstance(body, str) else json.dumps(body)
 
     def json(self) -> object:
-        """Decode the body like ``requests`` does."""
+        """This method decodes the body like ``requests`` does."""
         return json.loads(self.text)
 
 
 class _FakeSession:
-    """Serve canned responses keyed by path and record every request."""
+    """This class serves canned responses keyed by path and records every request."""
 
     def __init__(self, routes: dict[tuple[str, str], _FakeResponse]) -> None:
-        """Keep the routing table: (path, time predicate) -> response."""
+        """This method keeps the routing table: (path, time predicate) -> response."""
         self.routes = routes
         self.calls: list[tuple[str, list[tuple[str, str]]]] = []
         # The session's own headers (none), and those sent with each request.
@@ -158,7 +158,7 @@ class _FakeSession:
         timeout: float,  # ruff: ignore[unused-method-argument] - mirrors requests
         headers: dict[str, str] | None = None,
     ) -> _FakeResponse:
-        """Return the canned response for a URL and its ``time`` predicate."""
+        """This method returns the canned response for a URL and its ``time`` predicate."""
         path = url.removeprefix(_BASE_URL)
         self.calls.append((path, params))
         self.sent_headers.append(dict(headers or {}))
@@ -171,7 +171,7 @@ class _FakeSession:
 def _client(
     routes: dict[tuple[str, str], _FakeResponse],
 ) -> tuple[CensusTrade, _FakeSession]:
-    """Build a client wired to a fake session (no throttle)."""
+    """This function builds a client wired to a fake session (no throttle)."""
     session = _FakeSession(routes)
     ct = CensusTrade(
         api_key=_KEY,
@@ -193,7 +193,7 @@ _DATA_ROUTES = {
 # --------------------------------------------------------------------------- #
 @pytest.fixture(autouse=True)
 def _reset_package_logger() -> Iterator[None]:
-    """Undo any CLI logging setup a test made, so tests stay independent."""
+    """This function undoes any CLI logging setup a test made, so tests stay independent."""
     yield
     log = logging.getLogger("census_trade")
     for handler in list(log.handlers):

@@ -1,5 +1,5 @@
 """
-Client and helpers for the U.S. Census Bureau international trade API.
+This module provides the client and helpers for the U.S. Census Bureau international trade API.
 
 The Census Bureau publishes monthly U.S. merchandise trade statistics -- imports
 and exports by commodity, partner country, district and mode of transport --
@@ -65,43 +65,54 @@ Command line:
     census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2024-12 --tidy
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import asyncio  # Runs the async client's yearly requests concurrently.
-import os  # Reads the CENSUS_API_KEY environment variable as a key fallback.
-from pathlib import Path  # Cross-platform filesystem paths for the outputs.
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, overload
+import asyncio  # For running the yearly requests concurrently
+import os  # For the CENSUS_API_KEY fallback
+from pathlib import Path  # For the output file paths
+from typing import (
+    TYPE_CHECKING,  # For imports needed only by the type checker
+    Any,  # For loosely typed payloads and keyword arguments
+    ClassVar,  # For the class-level settings
+    Literal,  # For the as_polars overloads
+    NamedTuple,  # For the request plan
+    overload,  # For the get_data return types
+)
 
-import httpx  # Async HTTP client backing :class:`AsyncCensusTrade`.
-import pandas as pd  # The core tabular data type used throughout the module.
-import requests  # HTTP client for calling the Census API.
+import httpx  # For the async client and its errors
+import pandas as pd  # For the result frames and the Excel writer
+import requests  # For the sync session and its errors
 from wrapkit.client import (  # Session, throttle, retries and key masking.
-    AsyncBaseClient,
-    BaseClient,
+    AsyncBaseClient,  # For the async client base
+    BaseClient,  # For the sync client base
 )
-from wrapkit.http import RateLimit, RetryPolicy  # The request limit and retries.
-from wrapkit.io import write_frame  # Shared CSV/Parquet/JSON writer.
-from wrapkit.log import package_logger  # Shared package logger.
+from wrapkit.http import RateLimit, RetryPolicy  # For the request limit and retry rules
+from wrapkit.io import write_frame  # For the CSV, Parquet and JSON writers
+from wrapkit.log import package_logger  # For the package logger
 
-from census_trade.endpoints import _ENDPOINTS
+from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from census_trade.incremental import (
-    _check_unique_keys,
-    _coerce_existing,
-    _read_existing,
-    _select_new,
-    _upsert,
+    _check_unique_keys,  # For refusing rows that share a key
+    _coerce_existing,  # For reading what is already held
+    _read_existing,  # For reading an existing CSV
+    _select_new,  # For picking new and revised rows
+    _upsert,  # For merging fresh rows over held ones
 )
-from census_trade.parsing import _as_polars, _rows_to_frame, _tidy
-from census_trade.periods import _time_chunks
-from census_trade.tidy import _to_tidy
-from census_trade.transforms import drop_aggregates
+from census_trade.parsing import (
+    _as_polars,  # For the polars conversion
+    _rows_to_frame,  # For turning payloads into frames
+    _tidy,  # For converting numbers and parsing dates
+)
+from census_trade.periods import _time_chunks  # For the yearly split of the time range
+from census_trade.tidy import _to_tidy  # For the tidy reshape
+from census_trade.transforms import drop_aggregates  # For dropping aggregate rows
 
 if TYPE_CHECKING:
-    import logging
-    from collections.abc import Mapping, Sequence
+    import logging  # For the logger type
+    from collections.abc import Mapping, Sequence  # For predicate and variable types
 
-    import polars as pl
-    from wrapkit.log import RedactFilter
+    import polars as pl  # For the polars return type
+    from wrapkit.log import RedactFilter  # For the redaction filter type
 
 
 # A decoded response: rows (header first) for data queries, a dict for metadata.
@@ -192,7 +203,7 @@ _log = package_logger("census_trade")
 
 def _redact(text: str, secret: str | None) -> str:
     """
-    Remove a secret from a piece of text.
+    This function removes a secret from a piece of text.
 
     The Census API takes the key as a URL parameter, so an error answer or a
     transport error can quote it. Every message that leaves this module goes
@@ -210,7 +221,7 @@ def _redact(text: str, secret: str | None) -> str:
 
 def _retry_policy(max_retries: int) -> RetryPolicy:
     """
-    Return the retry rules for a client with ``max_retries`` retries.
+    This function returns the retry rules for a client with ``max_retries`` retries.
 
     HTTP 429, 500, 502, 503 and 504 and transport failures are retried with a
     jittered backoff of about 1s, 2s, 4s and 8s (at most 30s each). A numeric
@@ -228,7 +239,7 @@ def _retry_policy(max_retries: int) -> RetryPolicy:
 
 def _check_retries(max_retries: int) -> None:
     """
-    Refuse a negative ``max_retries``.
+    This function refuses a negative ``max_retries``.
 
     Args:
         max_retries (int): Retries of a transient failure.
@@ -243,7 +254,7 @@ def _check_retries(max_retries: int) -> None:
 
 def _no_rows(resp: requests.Response | httpx.Response) -> bool:
     """
-    Tell whether an answer means "no rows": HTTP 204 or an empty body.
+    This function tells whether an answer means "no rows": HTTP 204 or an empty body.
 
     The Census API answers a query without rows with HTTP 204 and an empty
     body; any other answer with an empty body is read the same way.
@@ -259,7 +270,7 @@ def _no_rows(resp: requests.Response | httpx.Response) -> bool:
 
 def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     """
-    Write ``frame`` to an Excel workbook, keeping formula-like text as text.
+    This function writes ``frame`` to an Excel workbook, keeping formula-like text as text.
 
     The data comes from a third-party API, and openpyxl stores any string that
     starts with ``=`` as a live formula, so a value such as ``=HYPERLINK(...)``
@@ -293,7 +304,7 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
 
 class _Plan(NamedTuple):
     """
-    The requests one :meth:`CensusTrade.get_data` call makes.
+    This class holds the requests one :meth:`CensusTrade.get_data` call makes.
 
     Attributes:
         name (str): The validated endpoint.
@@ -310,7 +321,7 @@ class _Plan(NamedTuple):
 
 class _CensusBase:
     """
-    What the sync and async clients share: settings, hooks, queries and results.
+    This class holds what the sync and async clients share: settings, hooks, queries and results.
 
     The class attributes are the settings wrapkit's
     :class:`~wrapkit.client.BaseClient` and
@@ -354,7 +365,7 @@ class _CensusBase:
     @property
     def api_key(self) -> str | None:
         """
-        The Census API key, or ``None`` when there is none.
+        This method returns the Census API key, or ``None`` when there is none.
 
         Assigning a key registers it with the redaction filter, so a key set
         after construction is masked too.
@@ -367,7 +378,7 @@ class _CensusBase:
     @api_key.setter
     def api_key(self, value: str | None) -> None:
         """
-        Set the key and register it with the redaction filter.
+        This method sets the key and registers it with the redaction filter.
 
         Args:
             value (str | None): The new key, or ``None`` for none.
@@ -377,7 +388,7 @@ class _CensusBase:
 
     def _resolve_key(self, api_key: str | None) -> str | None:  # ruff: ignore[no-self-use] - a wrapkit hook
         """
-        Return the key to use: the one given, else ``CENSUS_API_KEY``.
+        This method returns the key to use: the one given, else ``CENSUS_API_KEY``.
 
         Unlike wrapkit's default, an empty ``api_key`` also falls back to the
         environment, and the key is used as given (not stripped), as before.
@@ -392,7 +403,7 @@ class _CensusBase:
 
     def _repr_fields(self) -> dict[str, object]:
         """
-        Return what ``repr`` shows: only whether a key is configured.
+        This method returns what ``repr`` shows: only whether a key is configured.
 
         Returns:
             dict[str, object]: ``api_key``, ``"set"`` or ``"missing"``.
@@ -401,7 +412,7 @@ class _CensusBase:
 
     def _check(self, resp: requests.Response | httpx.Response, label: str) -> None:
         """
-        Raise :class:`RuntimeError` for an error answer, with the key removed.
+        This method raises :class:`RuntimeError` for an error answer, with the key removed.
 
         Errors come back as plain text with a 4xx status. HTTP 204 and an
         empty body pass whatever the status: they mean "no rows".
@@ -427,7 +438,7 @@ class _CensusBase:
         self, resp: requests.Response | httpx.Response, label: str
     ) -> _Payload:
         """
-        Decode an answer that passed :meth:`_check` into a payload.
+        This method decodes an answer that passed :meth:`_check` into a payload.
 
         Args:
             resp (requests.Response | httpx.Response): The answer.
@@ -457,7 +468,7 @@ class _CensusBase:
 
     def _failure(self, exc: Exception) -> RuntimeError:
         """
-        Turn a transport error into the module's error, with the key removed.
+        This method turns a transport error into the module's error, with the key removed.
 
         Args:
             exc (Exception): The ``requests`` or ``httpx`` error (wrapkit has
@@ -472,7 +483,7 @@ class _CensusBase:
 
     def _key_params(self) -> list[tuple[str, str]]:
         """
-        Return the ``key`` parameter, checking that a key is configured.
+        This method returns the ``key`` parameter, checking that a key is configured.
 
         Returns:
             list[tuple[str, str]]: A one-element list with the ``key`` pair.
@@ -492,7 +503,7 @@ class _CensusBase:
     @staticmethod
     def _check_endpoint(endpoint: str) -> str:
         """
-        Normalise and validate an endpoint name.
+        This method normalises and validates an endpoint name.
 
         Args:
             endpoint (str): An endpoint such as ``"imports/hs"``.
@@ -515,7 +526,7 @@ class _CensusBase:
     @staticmethod
     def endpoints() -> pd.DataFrame:
         """
-        List the supported endpoints.
+        This method lists the supported endpoints.
 
         Returns:
             pd.DataFrame: One row per endpoint, with the predicate that holds its
@@ -531,7 +542,7 @@ class _CensusBase:
     @staticmethod
     def _variables_frame(meta: _Payload) -> pd.DataFrame:
         """
-        Turn an endpoint's ``variables.json`` into a table.
+        This method turns an endpoint's ``variables.json`` into a table.
 
         Args:
             meta (_Payload): The decoded metadata.
@@ -558,7 +569,7 @@ class _CensusBase:
     @staticmethod
     def _default_variables(name: str) -> list[str]:
         """
-        Return the default ``get`` list for an endpoint.
+        This method returns the default ``get`` list for an endpoint.
 
         Args:
             name (str): A validated endpoint name.
@@ -589,7 +600,7 @@ class _CensusBase:
         predicates: Mapping[str, str] | None,
     ) -> _Plan:
         """
-        Turn :meth:`CensusTrade.get_data`'s arguments into the yearly requests.
+        This method turns :meth:`CensusTrade.get_data`'s arguments into the yearly requests.
 
         Args:
             endpoint (str): As for :meth:`CensusTrade.get_data`.
@@ -638,7 +649,7 @@ class _CensusBase:
         tidy: bool,
     ) -> pd.DataFrame:
         """
-        Stack the yearly payloads into the result DataFrame.
+        This method stacks the yearly payloads into the result DataFrame.
 
         Args:
             plan (_Plan): The query.
@@ -681,7 +692,7 @@ class _CensusBase:
 
 class CensusTrade(_CensusBase, BaseClient):
     """
-    Client for the U.S. Census Bureau international trade timeseries API.
+    This class is the client for the U.S. Census Bureau international trade timeseries API.
 
     One instance authenticates, lists endpoints and their variables, and pulls
     monthly trade rows into tidy DataFrames. The session, the User-Agent, the
@@ -728,7 +739,7 @@ class CensusTrade(_CensusBase, BaseClient):
         max_retries: int = _MAX_RETRIES,
     ) -> None:
         """
-        Initialise the client; no network access happens here.
+        This method initialises the client; no network access happens here.
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
@@ -760,7 +771,7 @@ class CensusTrade(_CensusBase, BaseClient):
     # ------------------------------------------------------------------ #
     def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
         """
-        Perform one GET against the API and return the decoded JSON payload.
+        This method performs one GET against the API and returns the decoded JSON payload.
 
         The request goes through wrapkit's ``_send``: every attempt waits on
         the throttle, and HTTP 429/500/502/503/504 and connection errors or
@@ -797,7 +808,7 @@ class CensusTrade(_CensusBase, BaseClient):
     # ------------------------------------------------------------------ #
     def variables(self, endpoint: str) -> pd.DataFrame:
         """
-        List an endpoint's variables (public metadata; no key needed).
+        This method lists an endpoint's variables (public metadata; no key needed).
 
         Args:
             endpoint (str): An endpoint such as ``"imports/hs"``.
@@ -827,7 +838,7 @@ class CensusTrade(_CensusBase, BaseClient):
         tidy: bool = False,
     ) -> pd.DataFrame:
         """
-        Do the work of :meth:`get_data`, always returning pandas.
+        This method does the work of :meth:`get_data`, always returning pandas.
 
         Args:
             endpoint (str): As for :meth:`get_data`.
@@ -900,7 +911,7 @@ class CensusTrade(_CensusBase, BaseClient):
         as_polars: bool = False,
     ) -> pd.DataFrame | pl.DataFrame:
         """
-        Fetch monthly trade rows into a tidy DataFrame.
+        This method fetches monthly trade rows into a tidy DataFrame.
 
         The month range is requested one calendar year at a time; the results
         are stacked, numeric fields are converted and a ``date`` column is added.
@@ -960,7 +971,7 @@ class CensusTrade(_CensusBase, BaseClient):
     # ------------------------------------------------------------------ #
     def to_csv(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
         """
-        Fetch data with :meth:`get_data` and write it to a CSV file.
+        This method fetches data with :meth:`get_data` and writes it to a CSV file.
 
         Args:
             path (str | Path): Destination file.
@@ -977,7 +988,7 @@ class CensusTrade(_CensusBase, BaseClient):
 
     def to_excel(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
         """
-        Fetch data with :meth:`get_data` and write it to an Excel workbook.
+        This method fetches data with :meth:`get_data` and writes it to an Excel workbook.
 
         Args:
             path (str | Path): Destination ``.xlsx`` file.
@@ -995,7 +1006,7 @@ class CensusTrade(_CensusBase, BaseClient):
 
     def to_parquet(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
         """
-        Fetch data with :meth:`get_data` and write it to a Parquet file.
+        This method fetches data with :meth:`get_data` and writes it to a Parquet file.
 
         Args:
             path (str | Path): Destination ``.parquet`` file.
@@ -1012,7 +1023,7 @@ class CensusTrade(_CensusBase, BaseClient):
 
     def to_json(self, path: str | Path, endpoint: str, **kwargs: Any) -> Path:
         """
-        Fetch data with :meth:`get_data` and write it as JSON records.
+        This method fetches data with :meth:`get_data` and writes it as JSON records.
 
         Args:
             path (str | Path): Destination ``.json`` file.
@@ -1039,7 +1050,7 @@ class CensusTrade(_CensusBase, BaseClient):
         **kwargs: Any,
     ) -> pd.DataFrame:
         """
-        Fetch only the rows missing from what is already held.
+        This method fetches only the rows missing from what is already held.
 
         The file-free building block of :meth:`update_csv`: it fetches the
         query and returns the rows whose key (``time`` and the code columns;
@@ -1073,7 +1084,7 @@ class CensusTrade(_CensusBase, BaseClient):
         self, path: str | Path, endpoint: str, **kwargs: Any
     ) -> pd.DataFrame:
         """
-        Create or update a CSV with new and revised rows.
+        This method creates or updates a CSV with new and revised rows.
 
         The first run (no file yet) writes the whole extract. Later runs fetch
         the query again and upsert on the row key (see
@@ -1119,7 +1130,7 @@ class CensusTrade(_CensusBase, BaseClient):
 
 class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
     """
-    Async counterpart of :class:`CensusTrade`, backed by ``httpx.AsyncClient``.
+    This class is the async counterpart of :class:`CensusTrade`, backed by ``httpx.AsyncClient``.
 
     Mirrors the read surface of :class:`CensusTrade`: :meth:`endpoints`,
     :meth:`variables` and :meth:`get_data`, with the same arguments (``tidy``
@@ -1170,7 +1181,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
         max_retries: int = _MAX_RETRIES,
     ) -> None:
         """
-        Initialise the async client; no network access happens here.
+        This method initialises the async client; no network access happens here.
 
         Args:
             api_key (str | None): API key, or ``None`` to read ``CENSUS_API_KEY``.
@@ -1208,7 +1219,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
     # ------------------------------------------------------------------ #
     async def _request(self, path: str, params: Sequence[tuple[str, str]]) -> _Payload:
         """
-        Perform one async GET and return the decoded JSON payload.
+        This method performs one async GET and returns the decoded JSON payload.
 
         The async twin of :meth:`CensusTrade._request`: the same throttle,
         retries (waiting with ``asyncio.sleep``), HTTP 204 handling and
@@ -1237,7 +1248,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
     # ------------------------------------------------------------------ #
     async def variables(self, endpoint: str) -> pd.DataFrame:
         """
-        List an endpoint's variables (async :meth:`CensusTrade.variables`).
+        This method lists an endpoint's variables (async :meth:`CensusTrade.variables`).
 
         Args:
             endpoint (str): An endpoint such as ``"imports/hs"``.
@@ -1266,7 +1277,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
         tidy: bool = False,
     ) -> pd.DataFrame:
         """
-        Do the work of :meth:`get_data`, always returning pandas.
+        This method does the work of :meth:`get_data`, always returning pandas.
 
         Args:
             endpoint (str): As for :meth:`CensusTrade.get_data`.
@@ -1292,7 +1303,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
 
         async def one(params: list[tuple[str, str]]) -> _Payload:
             """
-            Fetch one yearly request once a slot is free.
+            This function fetches one yearly request once a slot is free.
 
             Args:
                 params (list[tuple[str, str]]): The request's parameters.
@@ -1357,7 +1368,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
         as_polars: bool = False,
     ) -> pd.DataFrame | pl.DataFrame:
         """
-        Fetch monthly trade rows (async :meth:`CensusTrade.get_data`).
+        This method fetches monthly trade rows (async :meth:`CensusTrade.get_data`).
 
         The yearly requests run concurrently (at most ``max_concurrency`` at a
         time); the rows equal the sync client's.

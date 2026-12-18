@@ -1,22 +1,22 @@
 """
-Public helpers that reshape a downloaded frame.
+This module provides public helpers that reshape a downloaded frame.
 
 :func:`drop_aggregates` keeps individual partner countries and
 :func:`add_freight_metrics` adds freight and unit-value measures to import
 data. Pure helpers with no HTTP.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
 if TYPE_CHECKING:
-    import pandas as pd
+    import pandas as pd  # For the frame and column types
 
 
 def drop_aggregates(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Keep individual partner countries and drop group and total rows.
+    This function keeps individual partner countries and drops group and total rows.
 
     The Census reports regional groupings (for example the European Union or
     "Pacific Rim Countries") and the all-country total alongside individual
@@ -42,7 +42,7 @@ def drop_aggregates(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     """
-    Divide two columns, returning ``NaN`` where the denominator is not positive.
+    This function divides two columns, returning ``NaN`` where the denominator is not positive.
 
     Args:
         numerator (pd.Series): The numerator.
@@ -56,7 +56,7 @@ def _ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
 
 def add_freight_metrics(frame: pd.DataFrame) -> pd.DataFrame:
     """
-    Add freight and unit-value measures to import data.
+    This function adds freight and unit-value measures to import data.
 
     Census import charges are the freight and insurance from the foreign port to
     the first U.S. port, and the customs value excludes them, so it is close to

@@ -1,20 +1,20 @@
 """
-The tidy (``tidy=True``) shape: one row per date, dimensions and measure.
+This module builds the tidy (``tidy=True``) shape: one row per date, dimensions and measure.
 
 Pure helpers with no HTTP.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any  # For type-only imports and loose dtypes
 
-import pandas as pd  # The core tabular data type used throughout the module.
+import pandas as pd  # For reshaping and typing the tidy frame
 
-from census_trade.endpoints import _ENDPOINTS
-from census_trade.parsing import _NUMERIC_SUFFIXES
+from census_trade.endpoints import _ENDPOINTS  # For each endpoint's code variable
+from census_trade.parsing import _NUMERIC_SUFFIXES  # For spotting numeric columns
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import Hashable  # For the dtype mapping's key type
 
 
 # The standard dimension columns of the tidy (``tidy=True``) frame, after
@@ -36,7 +36,7 @@ _TIDY_DIMS = (
 # --------------------------------------------------------------------------- #
 def _is_measure(column: object) -> bool:
     """
-    Tell whether a column holds a measure (a monthly or year-to-date number).
+    This function tells whether a column holds a measure (a monthly or year-to-date number).
 
     Args:
         column (object): A column name.
@@ -49,7 +49,7 @@ def _is_measure(column: object) -> bool:
 
 def _is_unit(column: object) -> bool:
     """
-    Tell whether a column names a quantity unit (``UNIT_QY1``, ``UNIT_QY2``).
+    This function tells whether a column names a quantity unit (``UNIT_QY1``, ``UNIT_QY2``).
 
     Args:
         column (object): A column name.
@@ -62,7 +62,7 @@ def _is_unit(column: object) -> bool:
 
 def _is_label(column: object) -> bool:
     """
-    Tell whether a column is a label rather than a code.
+    This function tells whether a column is a label rather than a code.
 
     Args:
         column (object): A column name.
@@ -77,7 +77,7 @@ def _is_label(column: object) -> bool:
 
 def _measure_unit(measure: str) -> str | None:
     """
-    Return the unit of a measure, or the unit column that holds it.
+    This function returns the unit of a measure, or the unit column that holds it.
 
     Values, charges, CIF values and duties are in US dollars, shipping weights
     in kilograms; the first and second quantities are in the row's
@@ -103,7 +103,7 @@ def _measure_unit(measure: str) -> str | None:
 
 def _extra_dims(frame: pd.DataFrame, code_var: str) -> list[str]:
     """
-    List the identifying columns beyond the standard tidy dimensions.
+    This function lists the identifying columns beyond the standard tidy dimensions.
 
     These are the code columns a query adds, such as a ``DISTRICT``
     predicate: every column that is not the date, a measure, a unit, a label
@@ -129,7 +129,7 @@ def _extra_dims(frame: pd.DataFrame, code_var: str) -> list[str]:
 
 def _text_column(frame: pd.DataFrame, column: str) -> pd.Series:
     """
-    Return a column as text, or an all-missing one if it is absent.
+    This function returns a column as text, or an all-missing one if it is absent.
 
     Args:
         frame (pd.DataFrame): The rows (index reset).
@@ -147,7 +147,7 @@ def _tidy_dimensions(
     frame: pd.DataFrame, endpoint: str
 ) -> tuple[pd.DataFrame, list[str]]:
     """
-    Build the ``date`` and dimension columns of the tidy frame.
+    This function builds the ``date`` and dimension columns of the tidy frame.
 
     Args:
         frame (pd.DataFrame): The rows, in the default shape (index reset).
@@ -183,7 +183,7 @@ def _tidy_dimensions(
 
 def _to_tidy(frame: pd.DataFrame, endpoint: str) -> pd.DataFrame:
     """
-    Reshape :meth:`CensusTrade.get_data` rows into the long ``tidy=True`` frame.
+    This function reshapes :meth:`CensusTrade.get_data` rows into the long ``tidy=True`` frame.
 
     The columns are ``date`` (first day of the month), the dimensions
     ``flow`` (``imports`` / ``exports``), ``classification`` (``hs``,

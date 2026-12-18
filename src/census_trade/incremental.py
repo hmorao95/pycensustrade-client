@@ -1,21 +1,25 @@
 """
-Incremental CSV updates: compare a fresh pull with an existing extract.
+This module handles incremental CSV updates: comparing a fresh pull with an existing extract.
 
 Pure helpers with no HTTP: they pick the row key and compared columns, read
 the existing CSV, select new or revised rows and merge them in.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-from pathlib import Path  # Cross-platform filesystem paths for the outputs.
-from typing import TYPE_CHECKING
+from pathlib import Path  # For the CSV paths
+from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
-import pandas as pd  # The core tabular data type used throughout the module.
+import pandas as pd  # For reading, comparing and merging frames
 
-from census_trade.tidy import _is_label, _is_measure, _is_unit
+from census_trade.tidy import (
+    _is_label,  # For spotting label columns
+    _is_measure,  # For spotting measure columns
+    _is_unit,  # For spotting unit columns
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence  # For the key column argument type
 
 
 # --------------------------------------------------------------------------- #
@@ -23,7 +27,7 @@ if TYPE_CHECKING:
 # --------------------------------------------------------------------------- #
 def _is_tidy(frame: pd.DataFrame) -> bool:
     """
-    Tell whether a frame has the ``tidy=True`` shape.
+    This function tells whether a frame has the ``tidy=True`` shape.
 
     Args:
         frame (pd.DataFrame): A result.
@@ -38,7 +42,7 @@ def _is_tidy(frame: pd.DataFrame) -> bool:
 
 def _row_key_columns(frame: pd.DataFrame) -> list[str]:
     """
-    Return the columns that identify a row for an upsert.
+    This function returns the columns that identify a row for an upsert.
 
     Every column that is not a value, a unit or a label: in the default shape
     that is ``time`` and the code columns (``CTY_CODE``, the commodity code,
@@ -71,7 +75,7 @@ def _row_key_columns(frame: pd.DataFrame) -> list[str]:
 
 def _compared_columns(frame: pd.DataFrame) -> list[str]:
     """
-    Return the columns whose change marks a row as revised.
+    This function returns the columns whose change marks a row as revised.
 
     Args:
         frame (pd.DataFrame): A result.
@@ -87,7 +91,7 @@ def _compared_columns(frame: pd.DataFrame) -> list[str]:
 
 def _row_keys(frame: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
     """
-    Render each row's key as one comparable string.
+    This function renders each row's key as one comparable string.
 
     Codes are compared as text and dates as ISO timestamps, so a fresh pull
     and a CSV round trip produce the same keys.
@@ -115,7 +119,7 @@ def _row_keys(frame: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
 
 def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
     """
-    Compare two aligned columns, counting two missing values as equal.
+    This function compares two aligned columns, counting two missing values as equal.
 
     In text columns a blank also equals a missing value: the API sends an
     empty ``UNIT_QY1`` as ``""``, which reads back from the stored CSV as
@@ -140,7 +144,7 @@ def _differs(fresh: pd.Series, prior: pd.Series) -> pd.Series:
 
 def _check_unique_keys(fresh: pd.DataFrame) -> None:
     """
-    Refuse a fetched frame whose rows do not each have their own key.
+    This function refuses a fetched frame whose rows do not each have their own key.
 
     The upsert keys a row on its code columns (see :func:`_row_key_columns`).
     A query whose variables leave out a code that tells its rows apart (the
@@ -168,7 +172,7 @@ def _select_new(
     fresh: pd.DataFrame, existing: pd.DataFrame, *, include_revisions: bool = True
 ) -> pd.DataFrame:
     """
-    Return the rows of ``fresh`` that are new, or revised, versus ``existing``.
+    This function returns the rows of ``fresh`` that are new, or revised, versus ``existing``.
 
     Args:
         fresh (pd.DataFrame): The rows just fetched.
@@ -199,7 +203,7 @@ def _select_new(
 
 def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
     """
-    Read a CSV written by :meth:`CensusTrade.update_csv` with the right types.
+    This function reads a CSV written by :meth:`CensusTrade.update_csv` with the right types.
 
     Every column is read as text, so codes keep their leading zeros
     (``CTY_CODE`` ``"0003"``, commodity ``"090111"``); then the measures (or
@@ -240,7 +244,7 @@ def _coerce_existing(
     existing: pd.DataFrame | str | Path, fresh: pd.DataFrame
 ) -> pd.DataFrame:
     """
-    Normalise what is already held (a frame or a CSV path) into a frame.
+    This function normalises what is already held (a frame or a CSV path) into a frame.
 
     Args:
         existing (pd.DataFrame | str | Path): The prior rows or a CSV path.
@@ -256,7 +260,7 @@ def _coerce_existing(
 
 def _upsert(existing: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
     """
-    Merge fresh rows over held ones: a revised key takes the fresh row.
+    This function merges fresh rows over held ones: a revised key takes the fresh row.
 
     Rows held but absent from ``fresh`` are kept, so history survives a
     narrower pull. The result is sorted like :meth:`CensusTrade.get_data`'s

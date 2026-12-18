@@ -1,20 +1,20 @@
 """
-Month parsing and the yearly split of a ``time`` range.
+This module handles month parsing and the yearly split of a ``time`` range.
 
 Pure helpers with no HTTP: they validate ``YYYY-MM`` months (or bare years)
 and cut a range into the calendar-year spans the clients request one by one.
 """
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import re  # Validates YYYY-MM months.
+import re  # For validating month, quarter and year bounds
 
-import pandas as pd  # The core tabular data type used throughout the module.
+import pandas as pd  # For monthly periods
 
 
 def _month(value: str | int, *, end: bool = False) -> pd.Period:
     """
-    Parse a month, quarter or year bound into a monthly period.
+    This function parses a month, quarter or year bound into a monthly period.
 
     A bound names a period and both ends of a range are inclusive. ``YYYY-MM``
     is that month. A coarser bound (``YYYY`` or ``YYYY-Qn``) stands for its
@@ -53,7 +53,7 @@ def _month(value: str | int, *, end: bool = False) -> pd.Period:
 
 def _time_chunks(start: str | int, end: str | int) -> list[str]:
     """
-    Split a month range into calendar-year ``time`` predicates.
+    This function splits a month range into calendar-year ``time`` predicates.
 
     Long ranges are requested one calendar year at a time, which keeps each
     response small.

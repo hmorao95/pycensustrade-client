@@ -1,40 +1,40 @@
-"""Tests for :mod:`census_trade.cli`: the Fire commands, code arguments and CLI logging."""
+"""This module tests :mod:`census_trade.cli`: the Fire commands, code arguments and CLI logging."""
 
-from __future__ import annotations
+from __future__ import annotations  # For postponed evaluation of annotations
 
-import logging
-import sys
-from typing import TYPE_CHECKING
+import logging  # For checking the package logger's level
+import sys  # For patching the command-line arguments
+from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
-import colorlog
-import fire
-import pandas as pd
-import pytest
+import colorlog  # For spotting the colored console formatter
+import fire  # For running CLI commands through Fire
+import pandas as pd  # For the recorder's empty frame
+import pytest  # For monkeypatching, output capture and raises
 
 from census_trade.cli import (
-    _CLI_HANDLER_FLAG,
-    _CODE_PARAMS,
-    _Cli,
-    _code_text,
-    _configure_logging,
-    _keep_codes_as_text,
-    main,
+    _CLI_HANDLER_FLAG,  # For finding the CLI's own handlers
+    _CODE_PARAMS,  # For the parameters kept as text
+    _Cli,  # For the CLI facade under test
+    _code_text,  # For checking the quote stripping
+    _configure_logging,  # For setting up CLI logging
+    _keep_codes_as_text,  # For the code-as-text setup
+    main,  # For the console entry point
 )
-from tests.conftest import _DATA_ROUTES, _client
+from tests.conftest import _DATA_ROUTES, _client  # For a client on the fake API
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from pathlib import Path  # For the temporary output paths
 
 
 def _cli(tmp_path: Path) -> _Cli:
-    """Return a CLI facade wired to the fake API."""
+    """This function returns a CLI facade wired to the fake API."""
     cli = _Cli.__new__(_Cli)
     cli._ct, _ = _client(_DATA_ROUTES)
     return cli
 
 
 def test_cli_listing(tmp_path: Path) -> None:
-    """Listing commands render text."""
+    """This function checks that listing commands render text."""
     cli = _cli(tmp_path)
     assert "imports/hs" in fire.Fire(cli, command=["endpoints"])
     assert "GEN_VAL_MO" in fire.Fire(cli, command=["variables", "imports/hs"])
@@ -47,7 +47,7 @@ def test_cli_listing(tmp_path: Path) -> None:
 
 
 def test_cli_bare_year_end_covers_the_whole_year(tmp_path: Path) -> None:
-    """``--end 2024`` (an int after Fire's parsing) runs through 2024-12."""
+    """This function checks that ``--end 2024`` (an int after Fire's parsing) runs through 2024-12."""
     ct, session = _client(_DATA_ROUTES)
     cli = _Cli.__new__(_Cli)
     cli._ct = ct
@@ -61,7 +61,7 @@ def test_cli_bare_year_end_covers_the_whole_year(tmp_path: Path) -> None:
 
 
 def test_cli_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Writers report the file; bare names go to outputs/."""
+    """This function checks that writers report the file; bare names go to outputs/."""
     monkeypatch.chdir(tmp_path)
     cli = _cli(tmp_path)
     status = fire.Fire(
@@ -98,7 +98,7 @@ def test_cli_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_main_reports_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Expected errors exit with code 1 and a one-line message."""
+    """This function checks that expected errors exit with code 1 and a one-line message."""
     monkeypatch.delenv("CENSUS_API_KEY", raising=False)
     monkeypatch.setattr(
         "sys.argv", ["census-trade", "get-data", "imports/hs", "--start", "2024-01"]
@@ -110,25 +110,25 @@ def test_main_reports_errors(
 
 
 class _Recorder:
-    """Stand-in client that records the keyword arguments the CLI passes on."""
+    """This class is a stand-in client that records the keyword arguments the CLI passes on."""
 
     def __init__(self, calls: list[dict[str, object]]) -> None:
-        """Keep the list that each call is appended to."""
+        """This method keeps the list that each call is appended to."""
         self.calls = calls
 
     def get_data(self, endpoint: str, **kwargs: object) -> pd.DataFrame:
-        """Record the call and return an empty frame."""
+        """This method records the call and returns an empty frame."""
         self.calls.append({"endpoint": endpoint, **kwargs})
         return pd.DataFrame()
 
     def to_csv(self, path: str, endpoint: str, **kwargs: object) -> str:
-        """Record the call and return the path."""
+        """This method records the call and returns the path."""
         self.calls.append({"endpoint": endpoint, **kwargs})
         return path
 
 
 def _recording_cli(calls: list[dict[str, object]]) -> _Cli:
-    """Return a CLI facade whose client records each call's keyword arguments."""
+    """This function returns a CLI facade whose client records each call's keyword arguments."""
     cli = _Cli.__new__(_Cli)
     cli._ct = _Recorder(calls)  # type: ignore[assignment]
     return cli
@@ -154,7 +154,7 @@ def _recording_cli(calls: list[dict[str, object]]) -> _Cli:
     ],
 )
 def test_cli_keeps_commodity_codes_as_text(command: list[str], expected: str) -> None:
-    """Commodity codes reach the client exactly as typed."""
+    """This function checks that commodity codes reach the client exactly as typed."""
     calls: list[dict[str, object]] = []
     _keep_codes_as_text()
     fire.Fire(_recording_cli(calls), command=command)
@@ -162,7 +162,7 @@ def test_cli_keeps_commodity_codes_as_text(command: list[str], expected: str) ->
 
 
 def test_cli_keeps_country_codes_and_writer_codes_as_text(tmp_path: Path) -> None:
-    """Country codes and the writers' codes keep their leading zeros too."""
+    """This function checks that country codes and the writers' codes keep their leading zeros too."""
     calls: list[dict[str, object]] = []
     _keep_codes_as_text()
     cli = _recording_cli(calls)
@@ -196,12 +196,12 @@ def test_cli_keeps_country_codes_and_writer_codes_as_text(tmp_path: Path) -> Non
     ],
 )
 def test_code_text_drops_one_pair_of_quotes(text: str, expected: str) -> None:
-    """Only a matching pair of quotes around the whole value is removed."""
+    """This function checks that only a matching pair of quotes around the whole value is removed."""
     assert _code_text(text) == expected
 
 
 def test_every_command_with_codes_keeps_them_as_text() -> None:
-    """Each command taking a code parameter gets the text parse function."""
+    """This function checks that each command taking a code parameter gets the text parse function."""
     _keep_codes_as_text()
     for name in ("get_data", "to_csv", "to_parquet"):
         named = fire.decorators.GetParseFns(getattr(_Cli, name))["named"]
@@ -210,7 +210,7 @@ def test_every_command_with_codes_keeps_them_as_text() -> None:
 
 
 def test_main_keeps_codes_as_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The console entry point applies the code handling itself."""
+    """This function checks that the console entry point applies the code handling itself."""
     calls: list[dict[str, object]] = []
     monkeypatch.setattr("census_trade.cli.CensusTrade", lambda: _Recorder(calls))
     monkeypatch.setattr(
@@ -232,13 +232,13 @@ def test_main_keeps_codes_as_text(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_configure_logging_rejects_unknown_level() -> None:
-    """A misspelled level is a clear error, not a silent default."""
+    """This function checks that a misspelled level is a clear error, not a silent default."""
     with pytest.raises(ValueError, match="log_level must be one of"):
         _configure_logging("loud")
 
 
 def test_configure_logging_does_not_stack_handlers() -> None:
-    """Reconfiguring replaces the CLI handlers instead of adding more."""
+    """This function checks that reconfiguring replaces the CLI handlers instead of adding more."""
     _configure_logging("INFO")
     _configure_logging("DEBUG")
     log = logging.getLogger("census_trade")
@@ -250,7 +250,7 @@ def test_configure_logging_does_not_stack_handlers() -> None:
 def test_configure_logging_console_goes_to_stderr(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Console log lines go to stderr so stdout stays pipeable."""
+    """This function checks that console log lines go to stderr so stdout stays pipeable."""
     _configure_logging("INFO")
     logging.getLogger("census_trade").info("hello from the log")
     captured = capsys.readouterr()
@@ -259,7 +259,7 @@ def test_configure_logging_console_goes_to_stderr(
 
 
 def test_configure_logging_file_gets_debug(tmp_path: Path) -> None:
-    """The log file records DEBUG lines even when the console is quieter."""
+    """This function checks that the log file records DEBUG lines even when the console is quieter."""
     log_file = tmp_path / "run.log"
     _configure_logging("WARNING", str(log_file))
     logging.getLogger("census_trade").debug("detail for the file")
@@ -268,13 +268,13 @@ def test_configure_logging_file_gets_debug(tmp_path: Path) -> None:
 
 
 def _fail() -> None:
-    """Raise an error, so a test can log a real traceback."""
+    """This function raises an error, so a test can log a real traceback."""
     msg = "boom"
     raise RuntimeError(msg)
 
 
 def test_log_file_tracebacks_have_no_color(tmp_path: Path) -> None:
-    """A traceback in the log file is plain text, even when the console colors it."""
+    """This function checks that a traceback in the log file is plain text, even when the console colors it."""
     log_file = tmp_path / "run.log"
     _configure_logging("DEBUG", str(log_file))
     log = logging.getLogger("census_trade")
@@ -303,7 +303,7 @@ def test_cli_log_level_flag(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """--log-level works before or after the subcommand."""
+    """This function checks that --log-level works before or after the subcommand."""
     out = fire.Fire(_Cli, command=command)
     assert "imports/hs" in out
     assert logging.getLogger("census_trade").level == logging.INFO
@@ -314,7 +314,7 @@ def test_cli_log_level_flag(
 def test_main_writes_traceback_to_log_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """On an expected error the log file keeps the full traceback."""
+    """This function checks that on an expected error the log file keeps the full traceback."""
     log_file = tmp_path / "census.log"
     monkeypatch.delenv("CENSUS_API_KEY", raising=False)
     monkeypatch.setattr(
@@ -330,9 +330,9 @@ def test_main_writes_traceback_to_log_file(
 
 
 def test_main_is_the_console_entry() -> None:
-    """``census_trade.main`` is the console script's ``cli`` under its earlier name."""
-    import census_trade
-    from census_trade import cli as cli_module
+    """This function checks that ``census_trade.main`` is the console script's ``cli`` under its earlier name."""
+    import census_trade  # For the package's main alias
+    from census_trade import cli as cli_module  # For the module's cli function
 
     assert census_trade.main is cli_module.cli
     assert main is cli_module.cli
@@ -341,8 +341,8 @@ def test_main_is_the_console_entry() -> None:
 def test_python_dash_m(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``python -m census_trade`` runs the CLI."""
-    import runpy
+    """This function checks that ``python -m census_trade`` runs the CLI."""
+    import runpy  # For running the package as a script
 
     monkeypatch.setattr("sys.argv", ["census-trade", "endpoints"])
     runpy.run_module("census_trade", run_name="__main__")
