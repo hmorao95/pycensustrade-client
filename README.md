@@ -1,6 +1,10 @@
 # census-trade-client
+*This project is independent and not affiliated with or endorsed by the U.S. Census Bureau.*
+*It was built to make research data extraction from the U.S. Census Bureau less burdensome and more reproducible: every request is rate-limited and logged.*
 
 [![PyPI](https://img.shields.io/pypi/v/census-trade-client.svg)](https://pypi.org/project/census-trade-client/)
+[![Downloads](https://static.pepy.tech/badge/census-trade-client/month)](https://pepy.tech/projects/census-trade-client)
+[![GitHub release](https://img.shields.io/github/v/release/hmorao95/census-trade-client)](https://github.com/hmorao95/census-trade-client/releases)
 [![CI](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml)
 [![Docs](https://github.com/hmorao95/census-trade-client/actions/workflows/docs.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/docs.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
