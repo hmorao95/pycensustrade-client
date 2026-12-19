@@ -38,7 +38,7 @@ Layout:
   not deployed. Build output (`docs/_build/`) is gitignored.
 
 Shared plumbing comes from [`wrapkit`](https://github.com/hmorao95/wrapkit),
-required from PyPI as `wrapkit>=0.9,<0.10` in `pyproject.toml`: the package
+required from PyPI as `wrapkit>=0.11,<0.12` in `pyproject.toml`: the package
 logger, CLI logging and the `main()` runner, polars conversion, the
 CSV/Parquet/JSON writers and the Fire helpers. Fix shared bugs there, release a
 new version, then raise the range here.
