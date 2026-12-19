@@ -89,6 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   hooks check `pyproject.toml`, the `uv.lock` sync and the workflows; every
   hook is pinned to a commit SHA. Added `.gitattributes` (LF line endings),
   `.editorconfig` and a pull request template.
+- CI also runs the tests on Python 3.13 (a `test` job on 3.12 and 3.13), so
+  every Python version the classifiers claim is tested.
+- The API reference no longer lists the client's settings attributes: the
+  `:exclude-members:` lines are now the one the `wrapkit.client` module
+  docstring recommends.
 
 ### Removed
 
