@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- `update_csv` runs on wrapkit's shared update, `update_frame`, instead of
+  this package's own merge and `DataFrame.to_csv`. What it adds, keeps and
+  returns is unchanged, and so are its log lines, the CLI's status line and
+  the `ValueError` for a file in the other shape, but:
+  - the CSV is written through `wrapkit.io.write_frame`, so the same extract
+    has the same bytes on every run and operating system (`\n` line endings),
+    and the first run writes it in the stored order (by date and codes, or in
+    the tidy shape by the dimensions and date) instead of the fetch order;
+  - a stored file with other columns (another `variables` list) raises
+    `wrapkit.incremental.SchemaChangeError` instead of being merged into a
+    mixed file.
 - Require wrapkit 0.11 (`wrapkit>=0.11,<0.12`). Every answer the client
   receives is now recorded with its time and hashes, and the client can record
   and replay snapshots; files written through `wrapkit.io.write_frame` are now

@@ -1,8 +1,10 @@
 """
 This module handles incremental CSV updates: comparing a fresh pull with an existing extract.
 
-Pure helpers with no HTTP: they pick the row key and compared columns, read
-the existing CSV, select new or revised rows and merge them in.
+Pure helpers with no HTTP: they pick the row key, the compared columns and
+the sort order, read the existing CSV and select new or revised rows.
+:meth:`census_trade.CensusTrade.update_csv` hands the merge and the write to
+wrapkit's ``update_frame``.
 """
 
 from __future__ import annotations  # For postponed evaluation of annotations
@@ -201,6 +203,62 @@ def _select_new(
     return fresh.loc[selected].reset_index(drop=True)
 
 
+def _check_shape(path: Path, fresh: pd.DataFrame) -> None:
+    """
+    This function refuses a stored CSV in the other shape than the fresh rows.
+
+    Args:
+        path (Path): The CSV; a missing or empty file passes.
+        fresh (pd.DataFrame): The rows just fetched, for the shape.
+
+    Raises:
+        ValueError: If the file is in the other shape than ``fresh`` (a tidy
+            file updated without ``tidy=True``, or the reverse): merging the
+            two would collapse the stored rows and rewrite the file.
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    stored_tidy = _is_tidy(pd.read_csv(path, nrows=0))
+    if stored_tidy != _is_tidy(fresh):
+        shape = "tidy" if stored_tidy else "default"
+        flag = "with" if stored_tidy else "without"
+        msg = f"{path} holds a {shape} extract; update it {flag} tidy=True"
+        raise ValueError(msg)
+
+
+def _number_columns(frame: pd.DataFrame) -> list[str]:
+    """
+    This function returns the columns read back as numbers from a stored CSV.
+
+    Args:
+        frame (pd.DataFrame): A result or the stored rows.
+
+    Returns:
+        list[str]: The measures, or ``value`` in the tidy shape.
+    """
+    return [str(c) for c in frame.columns if _is_measure(c) or c == "value"]
+
+
+def _sort_columns(fresh: pd.DataFrame) -> list[str]:
+    """
+    This function returns the order of a stored extract's rows.
+
+    Like :meth:`CensusTrade.get_data`'s: by date and then the codes (partner
+    first) in the default shape, by the dimensions and then the date in the
+    tidy shape.
+
+    Args:
+        fresh (pd.DataFrame): The rows just fetched.
+
+    Returns:
+        list[str]: The sort columns.
+    """
+    keys = _row_key_columns(fresh)
+    if _is_tidy(fresh):
+        return [*(k for k in keys if k != "date"), "date"]
+    return ["date", *keys] if "date" in fresh.columns else keys
+
+
 def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
     """
     This function reads a CSV written by :meth:`CensusTrade.update_csv` with the right types.
@@ -215,26 +273,16 @@ def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
 
     Returns:
         pd.DataFrame: The rows held; empty (with ``fresh``'s columns) if the
-        file is missing or empty.
-
-    Raises:
-        ValueError: If the file is in the other shape than ``fresh`` (a tidy
-            file updated without ``tidy=True``, or the reverse): merging the
-            two would collapse the stored rows and rewrite the file.
+        file is missing or empty. A file in the other shape than ``fresh``
+        raises ``ValueError`` (see :func:`_check_shape`).
     """
     if not path.exists() or path.stat().st_size == 0:
         return fresh.iloc[0:0]
-    stored_tidy = _is_tidy(pd.read_csv(path, nrows=0))
-    if stored_tidy != _is_tidy(fresh):
-        shape = "tidy" if stored_tidy else "default"
-        flag = "with" if stored_tidy else "without"
-        msg = f"{path} holds a {shape} extract; update it {flag} tidy=True"
-        raise ValueError(msg)
+    _check_shape(path, fresh)
     # Only a blank cell is missing, so codes such as "NA" or "NULL" stay text.
     frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
-    for column in frame.columns:
-        if _is_measure(column) or column == "value":
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    for column in _number_columns(frame):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
     if "date" in frame.columns:
         frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ns]")
     return frame
@@ -256,28 +304,3 @@ def _coerce_existing(
     if isinstance(existing, (str, Path)):
         return _read_existing(Path(existing), fresh)
     return existing.copy()
-
-
-def _upsert(existing: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
-    """
-    This function merges fresh rows over held ones: a revised key takes the fresh row.
-
-    Rows held but absent from ``fresh`` are kept, so history survives a
-    narrower pull. The result is sorted like :meth:`CensusTrade.get_data`'s
-    (by date and partner) or, in the tidy shape, by the dimensions and date.
-
-    Args:
-        existing (pd.DataFrame): The rows held.
-        fresh (pd.DataFrame): The rows just fetched.
-
-    Returns:
-        pd.DataFrame: The combined rows, index reset.
-    """
-    keys = _row_key_columns(fresh)
-    frames = [frame for frame in (existing, fresh) if not frame.empty]
-    combined = pd.concat(frames, ignore_index=True)
-    combined = combined.loc[~_row_keys(combined, keys).duplicated(keep="last")]
-    order = ["date", *keys] if "date" in combined.columns else keys
-    if _is_tidy(fresh):
-        order = [*(k for k in keys if k != "date"), "date"]
-    return combined.sort_values(order, kind="stable").reset_index(drop=True)

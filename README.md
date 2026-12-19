@@ -157,7 +157,11 @@ runs fetch the query again and upsert on the row key (`time` and the code
 columns, or in the tidy shape the dimension codes, `variable` and `date`), so
 revised values overwrite stored ones, new months are added, rows outside the
 new fetch are kept, and an unchanged file is left alone. It returns the new and
-revised rows. `new_observations` returns the same delta without a file.
+revised rows. `new_observations` returns the same delta without a file. The update is wrapkit's
+`update_frame`, so the same extract has the same bytes on every run, sorted
+like `get_data`'s rows. Use the same `tidy` setting and variables on every run:
+a file in the other shape raises `ValueError`, and one with other columns
+`wrapkit.incremental.SchemaChangeError`, instead of mixing rows.
 
 ```python
 ct.update_csv(

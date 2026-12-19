@@ -92,11 +92,14 @@ from wrapkit.log import package_logger  # For the package logger
 
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from census_trade.incremental import (
+    _check_shape,  # For refusing a stored CSV in the other shape
     _check_unique_keys,  # For refusing rows that share a key
     _coerce_existing,  # For reading what is already held
-    _read_existing,  # For reading an existing CSV
+    _compared_columns,  # For the columns whose change is a revision
+    _number_columns,  # For the columns read back as numbers
+    _row_key_columns,  # For the row key
     _select_new,  # For picking new and revised rows
-    _upsert,  # For merging fresh rows over held ones
+    _sort_columns,  # For the order of the stored rows
 )
 from census_trade.parsing import (
     _as_polars,  # For the polars conversion
@@ -1093,7 +1096,11 @@ class CensusTrade(_CensusBase, BaseClient):
         nothing changed the file is left untouched. Works in the default and
         the ``tidy=True`` shape (use the same one on every run: a CSV in the
         other shape raises :class:`ValueError`). A query whose rows do not
-        each have their own key (see :meth:`new_observations`) raises too.
+        each have their own key (see :meth:`new_observations`) raises too, and
+        a stored file with other columns (another ``variables`` list) raises
+        ``wrapkit.incremental.SchemaChangeError``. The file is written through
+        wrapkit's ``update_frame``, so the same extract has the same bytes on
+        every run.
 
         Args:
             path (str | Path): The CSV.
@@ -1104,28 +1111,34 @@ class CensusTrade(_CensusBase, BaseClient):
             pd.DataFrame: The rows added or revised (everything on the first
             run); empty when the file was already up to date.
         """
+        from wrapkit.incremental import update_frame  # For the shared update
+
         target = Path(path)
         fresh = self._get_frame(endpoint, **kwargs)
         _check_unique_keys(fresh)
-        if not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fresh.to_csv(target, index=False)
-            _log.info("Created %s with %d rows", target, len(fresh))
-            return fresh
-        held = _read_existing(target, fresh)
-        changed = _select_new(fresh, held)
-        if changed.empty:
-            _log.info("%s is already up to date", target)
-            return changed
-        combined = _upsert(held, fresh)
-        combined.to_csv(target, index=False)
-        _log.info(
-            "Upserted %d new/revised rows into %s (%d rows total)",
-            len(changed),
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _check_shape(target, fresh)
+        result = update_frame(
             target,
-            len(combined),
+            fresh,
+            _row_key_columns(fresh),
+            _sort_columns(fresh),
+            value_cols=_compared_columns(fresh),
+            number_cols=_number_columns(fresh),
+            date_cols=["date"] if "date" in fresh.columns else [],
         )
-        return changed
+        if result.created:
+            _log.info("Created %s with %d rows", target, result.rows)
+        elif not result.written:
+            _log.info("%s is already up to date", target)
+        else:
+            _log.info(
+                "Upserted %d new/revised rows into %s (%d rows total)",
+                len(result.changes),
+                target,
+                result.rows,
+            )
+        return result.changes
 
 
 class AsyncCensusTrade(_CensusBase, AsyncBaseClient):

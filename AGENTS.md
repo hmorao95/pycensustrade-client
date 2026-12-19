@@ -61,8 +61,10 @@ answers raise `RuntimeError` with the key removed). `_request` turns a
 transport error into `RuntimeError` ("Request to the Census API failed").
 `tests/conftest.py` lifts the limit (the classes' `rate_limit`) for tests that
 do not request the `provider_limit` fixture. The wrapper keeps `_redact`, the
-tidy reshaping (its `variable` column and sort order), the incremental helpers
-(their own key, NaN and CSV-reading rules), `to_excel` (default sheet name)
+tidy reshaping (its `variable` column and sort order), the `new_observations`
+helpers (their own key, NaN and CSV-reading rules; `update_csv` runs on
+`wrapkit.incremental.update_frame` with the same key, compared columns and
+sort order), `to_excel` (default sheet name)
 and the code parser `_code_text` (it keeps codes as raw text).
 
 ## Setup

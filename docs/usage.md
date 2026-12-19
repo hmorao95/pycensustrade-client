@@ -94,7 +94,11 @@ row key (`time` and the code columns, or in the tidy shape the dimension codes,
 added, rows outside the new fetch are kept, and an unchanged file is left alone.
 It returns the new and revised rows.
 {py:meth}`~census_trade.CensusTrade.new_observations` returns the same delta
-without a file.
+without a file. The update is wrapkit's
+`update_frame`, so the same extract has the same bytes on every run, sorted
+like `get_data`'s rows. Use the same `tidy` setting and variables on every run:
+a file in the other shape raises `ValueError`, and one with other columns
+`wrapkit.incremental.SchemaChangeError`, instead of mixing rows.
 
 ```python
 ct.update_csv(

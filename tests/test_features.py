@@ -18,6 +18,7 @@ import httpx  # For the mock transport, requests and errors
 import pandas as pd  # For building, reading and comparing frames
 import polars as pl  # For checking polars results
 import pytest  # For monkeypatching, log capture, approx and raises
+from wrapkit.incremental import SchemaChangeError  # For the column-change error
 
 from census_trade import AsyncCensusTrade, CensusTrade  # For the clients under test
 from census_trade.cli import _Cli  # For the CLI facade
@@ -378,6 +379,23 @@ def test_update_csv_rejects_other_shape(tmp_path: Path, *, tidy: bool) -> None:
     assert path.read_bytes() == before
     with pytest.raises(ValueError, match="extract"):
         _client().new_observations(path, "imports/hs", start="2024-01", tidy=not tidy)
+
+
+def test_update_csv_refuses_other_columns(tmp_path: Path) -> None:
+    """This function checks that a query with other variables raises instead of mixing rows in the stored CSV."""
+    header = ["CTY_CODE", "CTY_NAME", "GEN_VAL_MO", "time"]
+    rows = [header, ["5520", "VIETNAM", "1000", "2024-01"]]
+    path = tmp_path / "coffee.csv"
+    _client(response=_FakeResponse(200, rows)).update_csv(
+        path, "imports/hs", variables="CTY_CODE,CTY_NAME,GEN_VAL_MO", start="2024-01"
+    )
+    before = path.read_bytes()
+    assert b"\r\n" not in before
+    with pytest.raises(SchemaChangeError, match="I_COMMODITY"):
+        _client().update_csv(path, "imports/hs", start="2024-01")
+    assert path.read_bytes() == before
+    # new_observations has no file to protect: every fetched row is new.
+    assert len(_client().new_observations(path, "imports/hs", start="2024-01")) == 2
 
 
 def test_update_csv_keeps_commodities_apart(tmp_path: Path) -> None:
