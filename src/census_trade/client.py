@@ -386,7 +386,7 @@ class _CensusBase:
         self._api_key = value
         self._redact.register(value)
 
-    def _resolve_key(self, api_key: str | None) -> str | None:  # ruff: ignore[no-self-use] - a wrapkit hook
+    def _resolve_key(self, api_key: str | None) -> str | None:  # ruff: ignore[unused-self] - a wrapkit hook
         """
         This method returns the key to use: the one given, else ``CENSUS_API_KEY``.
 
@@ -753,7 +753,7 @@ class CensusTrade(_CensusBase, BaseClient):
             ValueError: If ``max_retries`` is negative, or (as
                 :class:`~wrapkit.http.RateLimitError`, from the throttle) if
                 ``requests_per_second`` is faster than :data:`RATE_LIMIT`.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised by _check_retries and wrapkit's throttle
+        """  # ruff: ignore[extraneous-docstring-exception] - raised by _check_retries and wrapkit's throttle
         _check_retries(max_retries)
         super().__init__(
             api_key=api_key,
@@ -796,7 +796,7 @@ class CensusTrade(_CensusBase, BaseClient):
         Raises:
             RuntimeError: On a network failure that is not retried, or
                 persists, with the key removed.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised as self._failure(exc)
+        """  # ruff: ignore[extraneous-docstring-exception] - raised as self._failure(exc)
         try:
             resp = self._send("GET", path, params=list(params))
         except requests.RequestException as exc:
@@ -1236,7 +1236,7 @@ class AsyncCensusTrade(_CensusBase, AsyncBaseClient):
         Raises:
             RuntimeError: On a network failure that is not retried, or
                 persists, with the key removed.
-        """  # ruff: ignore[docstring-extraneous-exception] - raised as self._failure(exc)
+        """  # ruff: ignore[extraneous-docstring-exception] - raised as self._failure(exc)
         try:
             resp = await self._send("GET", path, params=list(params))
         except httpx.HTTPError as exc:

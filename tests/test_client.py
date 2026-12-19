@@ -250,8 +250,8 @@ def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
         def get(
             url: str,
             params: list[tuple[str, str]],
-            timeout: float,  # ruff: ignore[unused-static-method-argument] - mirrors requests
-            headers: dict[str, str],  # ruff: ignore[unused-static-method-argument] - mirrors requests
+            timeout: float,  # ruff: ignore[unused-static-method-parameter] - mirrors requests
+            headers: dict[str, str],  # ruff: ignore[unused-static-method-parameter] - mirrors requests
         ) -> None:
             msg = f"failed: {url}?key={dict(params)['key']}"
             raise requests.ConnectionError(msg)

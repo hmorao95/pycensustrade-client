@@ -155,7 +155,7 @@ class _FakeSession:
         self,
         url: str,
         params: list[tuple[str, str]],
-        timeout: float,  # ruff: ignore[unused-method-argument] - mirrors requests
+        timeout: float,  # ruff: ignore[unused-method-parameter] - mirrors requests
         headers: dict[str, str] | None = None,
     ) -> _FakeResponse:
         """This method returns the canned response for a URL and its ``time`` predicate."""
