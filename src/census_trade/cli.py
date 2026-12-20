@@ -375,14 +375,14 @@ def cli() -> None:
     """
     This function runs the Fire-generated command-line interface.
 
-    This is the ``census-trade`` console script's entry point. It returns
+    This is the ``pycensustrade-client`` console script's entry point. It returns
     ``None``, so a successful command exits 0.
 
     For example::
 
-        census-trade endpoints
-        census-trade variables imports/hs
-        census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6
+        pycensustrade-client endpoints
+        pycensustrade-client variables imports/hs
+        pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111
 
     An expected error (missing key, unknown endpoint, API failure) prints a
     concise ``Error: ...`` message on stderr and exits with code 1 (a
@@ -394,7 +394,7 @@ def cli() -> None:
     # --log-file). Bare boolean flags are pinned so they work in any position.
     run(
         _Cli,
-        name="census-trade",
+        name="pycensustrade-client",
         logger=_log,
         expected=(ValueError, RuntimeError, KeyError),
         argv=sys.argv[1:],

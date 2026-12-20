@@ -59,10 +59,10 @@ Example:
     ... )
 
 Command line:
-    census-trade endpoints
-    census-trade variables imports/hs
-    census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-12
-    census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2024-12 --tidy
+    pycensustrade-client endpoints
+    pycensustrade-client variables imports/hs
+    pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-12
+    pycensustrade-client update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2024-12 --tidy
 """
 
 from __future__ import annotations  # For postponed evaluation of annotations
@@ -132,7 +132,7 @@ _ENV_KEY = "CENSUS_API_KEY"
 _TIMEOUT = 120.0
 
 # The User-Agent of every request, unless a caller's session sets its own.
-_USER_AGENT = "census-trade-client (+https://github.com/hmorao95/census-trade-client)"
+_USER_AGENT = "pycensustrade-client (+https://github.com/hmorao95/pycensustrade-client)"
 
 # Variables requested when the caller names none: partner, values, quantities,
 # weights and charges by mode of transport. Imports carry customs value (about
@@ -343,8 +343,8 @@ class _CensusBase:
     the transport.
     """
 
-    distribution: ClassVar[str] = "census-trade-client"
-    project_url: ClassVar[str] = "https://github.com/hmorao95/census-trade-client"
+    distribution: ClassVar[str] = "pycensustrade-client"
+    project_url: ClassVar[str] = "https://github.com/hmorao95/pycensustrade-client"
     default_base_url: ClassVar[str] = _BASE_URL
     default_timeout: ClassVar[float] = _TIMEOUT
     rate_limit: ClassVar[RateLimit | None] = RATE_LIMIT

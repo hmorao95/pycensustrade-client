@@ -1,4 +1,4 @@
-# census-trade-client
+# pycensustrade-client
 
 A small, typed Python wrapper around the U.S. Census Bureau
 [international trade API](https://www.census.gov/data/developers/data-sets/international-trade.html).

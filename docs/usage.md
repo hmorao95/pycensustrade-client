@@ -63,7 +63,7 @@ long = ct.get_data(
 ## Polars
 
 `as_polars=True` returns a `polars.DataFrame` (tidy or not). polars is an
-optional extra: `pip install "census-trade-client[polars]"`.
+optional extra: `pip install "pycensustrade-client[polars]"`.
 
 ## Export and incremental updates
 
@@ -203,10 +203,10 @@ On the command line, two flags work with any command (before or after it):
 
 ```bash
 # Colored log lines on stderr; stdout keeps only the command's output
-uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --log-level info
+uv run pycensustrade-client get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --log-level info
 
 # Also append a full DEBUG log with timestamps (bare names go to outputs/)
-uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --log-file census.log
+uv run pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --log-file census.log
 ```
 
 `--log-level` takes `debug`, `info`, `warning` (the default, which keeps the
@@ -220,13 +220,13 @@ The CLI is generated from the library with python-fire: every method is a
 subcommand and every parameter a flag.
 
 ```bash
-uv run census-trade endpoints
-uv run census-trade variables imports/hs
-uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-03 --countries-only
-uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2014-01 --end 2024-12
-uv run census-trade to-parquet coffee.parquet --endpoint imports/hs --commodity 090111 --level HS6
-uv run census-trade get-data imports/hs --commodity 090111 --start 2024-01 --tidy
-uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
+uv run pycensustrade-client endpoints
+uv run pycensustrade-client variables imports/hs
+uv run pycensustrade-client get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-03 --countries-only
+uv run pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2014-01 --end 2024-12
+uv run pycensustrade-client to-parquet coffee.parquet --endpoint imports/hs --commodity 090111 --level HS6
+uv run pycensustrade-client get-data imports/hs --commodity 090111 --start 2024-01 --tidy
+uv run pycensustrade-client update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
 ```
 
 A bare filename is written under `outputs/`. `--tidy` and `--countries-only`

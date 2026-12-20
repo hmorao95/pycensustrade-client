@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 _NUMERIC_SUFFIXES = ("_MO", "_YR")
 
 # Distribution name, for the hint when the optional polars extra is missing.
-_DIST_NAME = "census-trade-client"
+_DIST_NAME = "pycensustrade-client"
 
 
 def _rows_to_frame(rows: list[list[str]]) -> pd.DataFrame:
