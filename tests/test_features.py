@@ -281,7 +281,7 @@ def test_missing_polars(monkeypatch: pytest.MonkeyPatch) -> None:
     """This function checks that without polars, the error names the extra."""
     monkeypatch.setitem(sys.modules, "polars", None)
     with pytest.raises(
-        ImportError, match=r"pip install \"census-trade-client\[polars\]\""
+        ImportError, match=r"pip install \"pycensustrade-client\[polars\]\""
     ):
         _client().get_data("imports/hs", start="2024-01", as_polars=True)
 

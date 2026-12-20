@@ -1,5 +1,5 @@
 [project]
-name = "census-trade-client"
+name = "pycensustrade-client"
 version = "0.4.0"
 description = "Python wrapper for the U.S. Census Bureau international trade API: monthly imports and exports by HS, NAICS and end-use code, with freight charges, unit values and containerized shipments, as tidy pandas DataFrames."
 readme = "README.md"
@@ -30,14 +30,14 @@ dependencies = [
 polars = ["polars>=1.0"]
 
 [project.urls]
-Homepage = "https://github.com/hmorao95/census-trade-client"
-Repository = "https://github.com/hmorao95/census-trade-client"
+Homepage = "https://github.com/hmorao95/pycensustrade-client"
+Repository = "https://github.com/hmorao95/pycensustrade-client"
 "Data source" = "https://www.census.gov/data/developers/data-sets/international-trade.html"
-Changelog = "https://github.com/hmorao95/census-trade-client/blob/main/CHANGELOG.md"
-Issues = "https://github.com/hmorao95/census-trade-client/issues"
+Changelog = "https://github.com/hmorao95/pycensustrade-client/blob/main/CHANGELOG.md"
+Issues = "https://github.com/hmorao95/pycensustrade-client/issues"
 
 [project.scripts]
-census-trade = "census_trade.cli:cli"
+pycensustrade-client = "census_trade.cli:cli"
 
 [dependency-groups]
 dev = [

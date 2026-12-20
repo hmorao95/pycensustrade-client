@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- **Breaking:** renamed to `pycensustrade-client` (was `census-trade-client`):
+  the distribution (`pip install pycensustrade-client`, extra
+  `pycensustrade-client[polars]`), the console command
+  (`pycensustrade-client`, was `census-trade`) and the repository
+  (`hmorao95/pycensustrade-client`; the old URL redirects). The old
+  distribution name and the old `census-trade` command stop working; install
+  under the new name. The import package (`import census_trade`), its logger,
+  its public imports and the `CENSUS_API_KEY` variable are unchanged. The
+  User-Agent now names `pycensustrade-client`.
 - `update_csv` runs on wrapkit's shared update, `update_frame`, instead of
   this package's own merge and `DataFrame.to_csv`. What it adds, keeps and
   returns is unchanged, and so are its log lines, the CLI's status line and
@@ -63,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   package now also defines `__version__`. Public imports from `census_trade`
   and the `census-trade` command are unchanged.
 - Renamed to `census-trade-client` (was `census-trade-api`): the PyPI distribution and the repository (and the console command, where it carried the old name). The import package is unchanged.
-- Published to PyPI as `census-trade-client`; wrapkit now comes from PyPI
+- Published to PyPI as `pycensustrade-client`; wrapkit now comes from PyPI
   (`wrapkit>=0.5,<0.6`).
 - **Breaking:** Python 3.12 is now the minimum supported version (3.10
   reached end of life in October 2026); 3.10 and 3.11 users keep 0.3.3, the
@@ -360,11 +369,11 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   logged, written to disk or used in a cache filename, and it is removed from
   every error message, since the Census API carries it in the request URL.
 
-[Unreleased]: https://github.com/hmorao95/census-trade-client/compare/v0.3.3...HEAD
-[0.3.3]: https://github.com/hmorao95/census-trade-client/compare/v0.3.2...v0.3.3
-[0.3.2]: https://github.com/hmorao95/census-trade-client/compare/v0.3.1...v0.3.2
-[0.3.1]: https://github.com/hmorao95/census-trade-client/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/hmorao95/census-trade-client/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/hmorao95/census-trade-client/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/hmorao95/census-trade-client/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/hmorao95/census-trade-client/releases/tag/v0.1.0
+[Unreleased]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/hmorao95/pycensustrade-client/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/hmorao95/pycensustrade-client/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/hmorao95/pycensustrade-client/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/hmorao95/pycensustrade-client/releases/tag/v0.1.0

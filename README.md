@@ -1,12 +1,12 @@
-# census-trade-client
+# pycensustrade-client
 *This project is independent and not affiliated with or endorsed by the U.S. Census Bureau.*
 *It was built to make research data extraction from the U.S. Census Bureau less burdensome and more reproducible: every request is rate-limited and logged.*
 
-[![PyPI](https://img.shields.io/pypi/v/census-trade-client.svg)](https://pypi.org/project/census-trade-client/)
-[![Downloads](https://static.pepy.tech/badge/census-trade-client/month)](https://pepy.tech/projects/census-trade-client)
-[![GitHub release](https://img.shields.io/github/v/release/hmorao95/census-trade-client)](https://github.com/hmorao95/census-trade-client/releases)
-[![CI](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/ci.yml)
-[![Docs](https://github.com/hmorao95/census-trade-client/actions/workflows/docs.yml/badge.svg)](https://github.com/hmorao95/census-trade-client/actions/workflows/docs.yml)
+[![PyPI](https://img.shields.io/pypi/v/pycensustrade-client.svg)](https://pypi.org/project/pycensustrade-client/)
+[![Downloads](https://static.pepy.tech/badge/pycensustrade-client/month)](https://pepy.tech/projects/pycensustrade-client)
+[![GitHub release](https://img.shields.io/github/v/release/hmorao95/pycensustrade-client)](https://github.com/hmorao95/pycensustrade-client/releases)
+[![CI](https://github.com/hmorao95/pycensustrade-client/actions/workflows/ci.yml/badge.svg)](https://github.com/hmorao95/pycensustrade-client/actions/workflows/ci.yml)
+[![Docs](https://github.com/hmorao95/pycensustrade-client/actions/workflows/docs.yml/badge.svg)](https://github.com/hmorao95/pycensustrade-client/actions/workflows/docs.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
@@ -59,12 +59,12 @@ message and from `urllib3`'s debug request logs. It is never written to disk.
 ## Installation
 
 ```bash
-uv add census-trade-client      # in a uv project
-pip install census-trade-client  # or with pip
+uv add pycensustrade-client      # in a uv project
+pip install pycensustrade-client  # or with pip
 ```
 
-For `as_polars=True`, add the optional extra: `uv add "census-trade-client[polars]"` or
-`pip install "census-trade-client[polars]"`.
+For `as_polars=True`, add the optional extra: `uv add "pycensustrade-client[polars]"` or
+`pip install "pycensustrade-client[polars]"`.
 
 Set your key for the session.
 
@@ -148,7 +148,7 @@ long = ct.get_data(
 ### Polars
 
 `as_polars=True` returns a `polars.DataFrame` (tidy or not). polars is an
-optional extra: `pip install "census-trade-client[polars]"`.
+optional extra: `pip install "pycensustrade-client[polars]"`.
 
 ### Incremental updates
 
@@ -253,13 +253,13 @@ up to one request per second.
 ## Command line
 
 ```bash
-uv run census-trade endpoints
-uv run census-trade variables imports/hs
-uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-03 --countries-only
-uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2014-01 --end 2024-12
-uv run census-trade to-parquet coffee.parquet --endpoint imports/hs --commodity 090111 --level HS6
-uv run census-trade get-data imports/hs --commodity 090111 --start 2024-01 --tidy
-uv run census-trade update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
+uv run pycensustrade-client endpoints
+uv run pycensustrade-client variables imports/hs
+uv run pycensustrade-client get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --end 2024-03 --countries-only
+uv run pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --start 2014-01 --end 2024-12
+uv run pycensustrade-client to-parquet coffee.parquet --endpoint imports/hs --commodity 090111 --level HS6
+uv run pycensustrade-client get-data imports/hs --commodity 090111 --start 2024-01 --tidy
+uv run pycensustrade-client update-csv coffee.csv --endpoint imports/hs --commodity 090111 --start 2024-01 --end 2025-12
 ```
 
 A bare filename is written under `outputs/`.
@@ -305,10 +305,10 @@ On the command line, two flags work with any command (before or after it):
 
 ```bash
 # Colored log lines on stderr; stdout keeps only the command's output
-uv run census-trade get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --log-level info
+uv run pycensustrade-client get-data imports/hs --commodity 090111 --level HS6 --start 2024-01 --log-level info
 
 # Also append a full DEBUG log with timestamps (bare names go to outputs/)
-uv run census-trade to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --log-file census.log
+uv run pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111 --level HS6 --log-file census.log
 ```
 
 `--log-level` takes `debug`, `info`, `warning` (the default, which keeps the
@@ -337,7 +337,7 @@ and its entry point `census_trade.cli:cli`.
 ```text
 src/census_trade/
   __init__.py          Public package interface for `census_trade`.
-  __main__.py          Run the `census-trade` command line with
+  __main__.py          Run the `pycensustrade-client` command line with
                        `python -m census_trade`.
   cli.py               Command-line interface for `census_trade`, powered by
                        python-fire.
@@ -394,7 +394,7 @@ it if needed). Python 3.12 is the minimum supported version.
 
 If you use this package, please cite it (see `CITATION.cff`):
 
-> Morão, H. (2026). *census-trade-client* (version 0.4.0). https://github.com/hmorao95/census-trade-client
+> Morão, H. (2026). *pycensustrade-client* (version 0.4.0). https://github.com/hmorao95/pycensustrade-client
 
 ## Data and terms
 

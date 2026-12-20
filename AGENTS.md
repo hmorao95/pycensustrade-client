@@ -5,7 +5,7 @@ may find it useful too.
 
 ## What this is
 
-`census-trade-client` is a small, typed Python wrapper around the U.S. Census
+`pycensustrade-client` is a small, typed Python wrapper around the U.S. Census
 Bureau international trade timeseries API. It authenticates with an API key,
 lists the trade endpoints and their variables, and pulls monthly imports and
 exports into tidy pandas DataFrames (yearly request chunks, numeric conversion,
@@ -83,7 +83,7 @@ because the next `uv run` reads `.python-version` and rebuilds `.venv` on 3.12.
 Run anything through `uv run` (the console script lives in `.venv`):
 
 ```bash
-uv run census-trade endpoints
+uv run pycensustrade-client endpoints
 uv run python -m census_trade --help
 ```
 
@@ -221,9 +221,10 @@ Bureau's terms forbid redistributing is committed or shipped in the package.
 - Publishing: a published GitHub release runs
   `.github/workflows/publish.yml` (`uv build` + `uv publish` via PyPI Trusted
   Publishing, no token), after checking that the tag, `pyproject.toml`,
-  `CITATION.cff` and `__version__` versions agree. It can also be run by hand. The PyPI
-  distribution is `census-trade-client`; wrapkit comes from PyPI. A Trusted Publisher and the
-  `pypi` environment must exist before the first release.
+  `CITATION.cff` and `__version__` versions agree. It can also be run by
+  hand. The PyPI distribution is `pycensustrade-client`; wrapkit comes from
+  PyPI. A Trusted Publisher and the `pypi` environment must exist before the
+  first release.
 - Workflow actions are pinned to commit SHAs (with the tag in a comment), and
   each workflow grants only `contents: read` unless a job needs more;
   Dependabot keeps the pins current.

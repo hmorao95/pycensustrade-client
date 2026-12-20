@@ -1,15 +1,17 @@
-"""This module holds the Sphinx configuration for the census-trade-client documentation site."""
+"""
+This module holds the Sphinx configuration for the pycensustrade-client docs site.
+"""
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
 from importlib import metadata  # For the installed package version
 
-project = "census-trade-client"
+project = "pycensustrade-client"
 author = "Hugo Morão"
 copyright = "2026, Hugo Morão"  # noqa: A001 - Sphinx requires this global name
 
 try:
-    release = metadata.version("census-trade-client")
+    release = metadata.version("pycensustrade-client")
 except metadata.PackageNotFoundError:  # pragma: no cover - not installed
     release = "0.0.0"
 version = release
@@ -38,8 +40,8 @@ intersphinx_mapping = {
 }
 
 html_theme = "pydata_sphinx_theme"
-html_title = "census-trade-client"
+html_title = "pycensustrade-client"
 html_theme_options = {
-    "github_url": "https://github.com/hmorao95/census-trade-client",
+    "github_url": "https://github.com/hmorao95/pycensustrade-client",
     "navigation_with_keys": True,
 }

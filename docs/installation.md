@@ -5,12 +5,12 @@ Requires Python 3.12 or newer.
 Install from PyPI with [uv](https://docs.astral.sh/uv/) or pip:
 
 ```bash
-uv add census-trade-client      # in a uv project
-pip install census-trade-client  # or with pip
+uv add pycensustrade-client      # in a uv project
+pip install pycensustrade-client  # or with pip
 ```
 
-For `as_polars=True`, add the optional extra: `pip install "census-trade-client[polars]"`
-(or `uv sync --extra polars`).
+For `as_polars=True`, add the optional extra:
+`pip install "pycensustrade-client[polars]"` (or `uv sync --extra polars`).
 
 ## API key
 

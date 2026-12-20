@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it using these metadata."
-title: "census-trade-client"
+title: "pycensustrade-client"
 abstract: >-
   A small Python wrapper for the U.S. Census Bureau international trade API:
   monthly imports and exports by HS, NAICS and end-use code, with customs and
@@ -14,8 +14,8 @@ authors:
 version: "0.4.0"
 date-released: "2026-11-18"
 license: MIT
-repository-code: "https://github.com/hmorao95/census-trade-client"
-url: "https://github.com/hmorao95/census-trade-client"
+repository-code: "https://github.com/hmorao95/pycensustrade-client"
+url: "https://github.com/hmorao95/pycensustrade-client"
 keywords:
   - census
   - international-trade

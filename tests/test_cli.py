@@ -101,7 +101,8 @@ def test_main_reports_errors(
     """This function checks that expected errors exit with code 1 and a one-line message."""
     monkeypatch.delenv("CENSUS_API_KEY", raising=False)
     monkeypatch.setattr(
-        "sys.argv", ["census-trade", "get-data", "imports/hs", "--start", "2024-01"]
+        "sys.argv",
+        ["pycensustrade-client", "get-data", "imports/hs", "--start", "2024-01"],
     )
     with pytest.raises(SystemExit) as info:
         main()
@@ -216,7 +217,7 @@ def test_main_keeps_codes_as_text(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "sys.argv",
         [
-            "census-trade",
+            "pycensustrade-client",
             "--log-level",
             "WARNING",
             "get-data",
@@ -320,7 +321,7 @@ def test_main_writes_traceback_to_log_file(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["census-trade", "--log-file", str(log_file), "get-data", "imports/hs"],
+        ["pycensustrade-client", "--log-file", str(log_file), "get-data", "imports/hs"],
     )
     with pytest.raises(SystemExit):
         main()
@@ -344,6 +345,6 @@ def test_python_dash_m(
     """This function checks that ``python -m census_trade`` runs the CLI."""
     import runpy  # For running the package as a script
 
-    monkeypatch.setattr("sys.argv", ["census-trade", "endpoints"])
+    monkeypatch.setattr("sys.argv", ["pycensustrade-client", "endpoints"])
     runpy.run_module("census_trade", run_name="__main__")
     assert "imports/hs" in capsys.readouterr().out
