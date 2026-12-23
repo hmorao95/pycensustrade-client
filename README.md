@@ -163,6 +163,13 @@ like `get_data`'s rows. Use the same `tidy` setting and variables on every run:
 a file in the other shape raises `ValueError`, and one with other columns
 `wrapkit.incremental.SchemaChangeError`, instead of mixing rows.
 
+`LAST_UPDATE` and the `*_FLAG` variables, when you request them, are not part of
+the row key. A changed flag counts as a revision; a changed `LAST_UPDATE` alone
+does not, so the stored one can be older than the API's until a value changes.
+A file that holds several rows for one key raises `ValueError` and is left as it
+is: earlier versions stored each revision of such a query as an extra row. Delete
+it and run `update_csv` again over the whole period.
+
 ```python
 ct.update_csv(
     "coffee.csv", "imports/hs", commodity="090111", start="2024-01", end="2025-12"

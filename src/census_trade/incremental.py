@@ -42,11 +42,41 @@ def _is_tidy(frame: pd.DataFrame) -> bool:
     return columns[:1] == ["date"] and columns[-3:] == ["variable", "value", "unit"]
 
 
+def _is_flag(column: object) -> bool:
+    """
+    This function tells whether a column flags a measure (``GEN_QY1_MO_FLAG``, a true zero).
+
+    Args:
+        column (object): A column name, in either shape's spelling.
+
+    Returns:
+        bool: ``True`` for names ending in ``_FLAG`` or ``_flag``.
+    """
+    return str(column).upper().endswith("_FLAG")
+
+
+def _is_status(column: object) -> bool:
+    """
+    This function tells whether a column describes a row's data rather than identifying the row.
+
+    ``LAST_UPDATE`` and the flags can change when Census revises a month, so
+    as part of the key they would make the revised row a second row.
+
+    Args:
+        column (object): A column name, in either shape's spelling.
+
+    Returns:
+        bool: ``True`` for ``LAST_UPDATE`` and the flag columns.
+    """
+    return str(column).upper() == "LAST_UPDATE" or _is_flag(column)
+
+
 def _row_key_columns(frame: pd.DataFrame) -> list[str]:
     """
     This function returns the columns that identify a row for an upsert.
 
-    Every column that is not a value, a unit or a label: in the default shape
+    Every column that is not a value, a unit, a label or a status
+    (``LAST_UPDATE`` and the ``*_FLAG`` variables): in the default shape
     that is ``time`` and the code columns (``CTY_CODE``, the commodity code,
     ``COMM_LVL``, predicates), the parsed ``date`` being derived from ``time``;
     in the tidy shape the dimension codes, ``variable`` and ``date``. Labels
@@ -63,7 +93,9 @@ def _row_key_columns(frame: pd.DataFrame) -> list[str]:
         return [
             str(c)
             for c in frame.columns
-            if str(c) not in {"value", "unit"} and not str(c).endswith("_name")
+            if str(c) not in {"value", "unit"}
+            and not str(c).endswith("_name")
+            and not _is_status(c)
         ]
     return [
         str(c)
@@ -72,6 +104,7 @@ def _row_key_columns(frame: pd.DataFrame) -> list[str]:
         and not _is_measure(c)
         and not _is_unit(c)
         and not _is_label(c)
+        and not _is_status(c)
     ]
 
 
@@ -79,16 +112,20 @@ def _compared_columns(frame: pd.DataFrame) -> list[str]:
     """
     This function returns the columns whose change marks a row as revised.
 
+    A new ``LAST_UPDATE`` alone, like a new label, is not a revision.
+
     Args:
         frame (pd.DataFrame): A result.
 
     Returns:
-        list[str]: ``value`` and ``unit`` in the tidy shape; the measures and
-        unit columns in the default one.
+        list[str]: ``value`` and ``unit`` in the tidy shape, the measures and
+        unit columns in the default one, then the flags in both.
     """
+    flags = [str(c) for c in frame.columns if _is_flag(c)]
     if _is_tidy(frame):
-        return ["value", "unit"]
-    return [str(c) for c in frame.columns if _is_measure(c) or _is_unit(c)]
+        return ["value", "unit", *flags]
+    measures = [str(c) for c in frame.columns if _is_measure(c) or _is_unit(c)]
+    return [*measures, *flags]
 
 
 def _row_keys(frame: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
@@ -166,6 +203,38 @@ def _check_unique_keys(fresh: pd.DataFrame) -> None:
             f"{int(duplicated.sum())} fetched rows share a key ({', '.join(keys)}) "
             "with another row, so updating would merge them; request the code "
             "variable that tells them apart (such as the endpoint's commodity code)"
+        )
+        raise ValueError(msg)
+
+
+def _check_stored_keys(path: Path, fresh: pd.DataFrame) -> None:
+    """
+    This function refuses a stored CSV that holds several rows for one key.
+
+    Earlier versions keyed rows on ``LAST_UPDATE`` and the flags too, and so
+    stored a revised row next to the one it replaced. The update would keep
+    the last of them, which outside the months just fetched need not be the
+    current one.
+
+    Args:
+        path (Path): The CSV; a missing or empty file passes, and so does one
+            without the key columns (``update_frame`` refuses it).
+        fresh (pd.DataFrame): The rows just fetched, for the shape.
+
+    Raises:
+        ValueError: If two stored rows share a key.
+    """
+    stored = _read_existing(path, fresh)
+    keys = _row_key_columns(fresh)
+    if not set(keys) <= set(stored.columns):
+        return
+    repeated = int(_row_keys(stored, keys).duplicated().sum())
+    if repeated:
+        msg = (
+            f"{path} holds {repeated} rows that repeat the key ({', '.join(keys)}) "
+            "of another row (earlier versions stored revisions of queries with "
+            "LAST_UPDATE or a *_FLAG variable this way); delete the file and run "
+            "update_csv again over the whole period"
         )
         raise ValueError(msg)
 
