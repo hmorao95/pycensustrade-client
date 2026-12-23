@@ -129,6 +129,16 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `update_csv` and `new_observations` no longer treat `LAST_UPDATE` and the
+  `*_FLAG` variables (such as `GEN_QY1_MO_FLAG`) as part of the row key, in
+  either shape. With one of them in `variables`, a revision that changed it was
+  stored as a second row for the same country, commodity and month, so sums
+  counted that month twice. The revised row now replaces the stored one. A
+  changed flag counts as a revision; a changed `LAST_UPDATE` alone does not.
+  The default variables include neither, so files made with them are fine.
+- `update_csv` raises a `ValueError` for a stored file that already holds such
+  repeated rows, and leaves it untouched. Delete the file and run `update_csv`
+  again over the whole period to get one row per key.
 - wrapkit v0.2.10 (pinned before v0.3.0): a cached answer whose file time is
   ahead of the clock is now fetched again instead of being served as fresh.
 

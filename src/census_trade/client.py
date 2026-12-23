@@ -93,6 +93,7 @@ from wrapkit.log import package_logger  # For the package logger
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from census_trade.incremental import (
     _check_shape,  # For refusing a stored CSV in the other shape
+    _check_stored_keys,  # For refusing a file with repeated rows
     _check_unique_keys,  # For refusing rows that share a key
     _coerce_existing,  # For reading what is already held
     _compared_columns,  # For the columns whose change is a revision
@@ -1059,7 +1060,8 @@ class CensusTrade(_CensusBase, BaseClient):
         query and returns the rows whose key (``time`` and the code columns;
         in the tidy shape the dimension codes, ``variable`` and ``date``) is
         not in ``existing``, plus, with ``include_revisions``, rows whose
-        values changed. Each fetched row must have its own key, or a
+        values, units or ``*_FLAG`` variables changed. ``LAST_UPDATE`` and the
+        flags are not part of the key. Each fetched row must have its own key, or a
         :class:`ValueError` is raised (a custom ``variables`` list without the
         commodity code, on a query that does not name one, can break this).
 
@@ -1096,7 +1098,10 @@ class CensusTrade(_CensusBase, BaseClient):
         nothing changed the file is left untouched. Works in the default and
         the ``tidy=True`` shape (use the same one on every run: a CSV in the
         other shape raises :class:`ValueError`). A query whose rows do not
-        each have their own key (see :meth:`new_observations`) raises too, and
+        each have their own key (see :meth:`new_observations`) raises too, as
+        does a stored file with several rows for one key (earlier versions
+        wrote these for queries with ``LAST_UPDATE`` or a ``*_FLAG``
+        variable; delete it and run again over the whole period), and
         a stored file with other columns (another ``variables`` list) raises
         ``wrapkit.incremental.SchemaChangeError``. The file is written through
         wrapkit's ``update_frame``, so the same extract has the same bytes on
@@ -1118,6 +1123,7 @@ class CensusTrade(_CensusBase, BaseClient):
         _check_unique_keys(fresh)
         target.parent.mkdir(parents=True, exist_ok=True)
         _check_shape(target, fresh)
+        _check_stored_keys(target, fresh)
         result = update_frame(
             target,
             fresh,
