@@ -68,7 +68,9 @@ Command line:
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the yearly requests concurrently
-import os  # For the CENSUS_API_KEY fallback
+import os  # For the CENSUS_API_KEY fallback and the operating system
+import secrets  # For the name of a workbook's temporary folder
+import shutil  # For removing that folder
 from pathlib import Path  # For the output file paths
 from typing import (
     TYPE_CHECKING,  # For imports needed only by the type checker
@@ -78,11 +80,13 @@ from typing import (
     NamedTuple,  # For the request plan
     overload,  # For the get_data return types
 )
+from urllib.parse import quote, quote_plus  # For a key as a URL writes it
 
 import httpx  # For the async client and its errors
 import pandas as pd  # For the result frames and the Excel writer
 import requests  # For the sync session and its errors
 from wrapkit.client import (  # Session, throttle, retries and key masking.
+    REPLAY_KEY,  # For the placeholder key of a replayed query
     AsyncBaseClient,  # For the async client base
     BaseClient,  # For the sync client base
 )
@@ -92,11 +96,13 @@ from wrapkit.log import package_logger  # For the package logger
 
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from census_trade.incremental import (
+    _check_levels,  # For refusing rows of a series held with another level
     _check_shape,  # For refusing a stored CSV in the other shape
-    _check_stored_keys,  # For refusing a file with repeated rows
+    _check_stored,  # For refusing a file these rows cannot update
     _check_unique_keys,  # For refusing rows that share a key
     _coerce_existing,  # For reading what is already held
     _compared_columns,  # For the columns whose change is a revision
+    _holds_rows,  # For telling a stored extract from a bare header
     _number_columns,  # For the columns read back as numbers
     _row_key_columns,  # For the row key
     _select_new,  # For picking new and revised rows
@@ -104,6 +110,9 @@ from census_trade.incremental import (
 )
 from census_trade.parsing import (
     _as_polars,  # For the polars conversion
+    _blank_missing_quantities,  # For quantities the API marks as missing
+    _quantity_flags,  # For the flags that mark them
+    _rows_split_by_flags,  # For rows that only an unreturned flag tells apart
     _rows_to_frame,  # For turning payloads into frames
     _tidy,  # For converting numbers and parsing dates
 )
@@ -117,6 +126,7 @@ if TYPE_CHECKING:
 
     import polars as pl  # For the polars return type
     from wrapkit.log import RedactFilter  # For the redaction filter type
+    from wrapkit.snapshot import Snapshot  # For the snapshot's type
 
 
 # A decoded response: rows (header first) for data queries, a dict for metadata.
@@ -170,9 +180,14 @@ _DEFAULT_EXPORT_VARIABLES = (
 _HS_IMPORT_EXTRA = ("GEN_QY1_MO", "UNIT_QY1")
 _HS_EXPORT_EXTRA = ("QTY_1_MO", "UNIT_QY1")
 
+# The most variables one query may name (the API's query limits page).
+_MAX_VARIABLES = 50
+
 # The file suffixes CensusTrade.to_excel writes (with openpyxl); pandas has no
 # writer for the others, so they raise as they did before.
 _EXCEL_SUFFIXES = frozenset({"xlsx", "xlsm"})
+# Rows of an Excel sheet, header included.
+_EXCEL_ROWS = 1_048_576
 
 # Concurrent requests an AsyncCensusTrade makes by default.
 _MAX_CONCURRENCY = 4
@@ -210,8 +225,9 @@ def _redact(text: str, secret: str | None) -> str:
     This function removes a secret from a piece of text.
 
     The Census API takes the key as a URL parameter, so an error answer or a
-    transport error can quote it. Every message that leaves this module goes
-    through here, on top of the masking wrapkit applies.
+    transport error can quote it, also as a URL writes it. Of a key pasted with
+    a line break each line is removed. Every message that leaves this module
+    goes through here, on top of the masking wrapkit applies.
 
     Args:
         text (str): The message to clean.
@@ -220,7 +236,23 @@ def _redact(text: str, secret: str | None) -> str:
     Returns:
         str: The text with every occurrence of the secret replaced by ``***``.
     """
-    return text.replace(secret, "***") if secret else text
+    for part in _key_parts(secret):
+        for spelling in (part, quote(part, safe=""), quote_plus(part)):
+            text = text.replace(spelling, "***")
+    return text
+
+
+def _key_parts(key: str | None) -> list[str]:
+    """
+    This function lists what to mask of a key: the whole, then the pieces white space cuts it into.
+
+    Args:
+        key (str | None): The key, or ``None`` for none.
+
+    Returns:
+        list[str]: The parts, longest first; one for a key without white space.
+    """
+    return sorted({key, *key.split()}, key=len, reverse=True) if key else []
 
 
 def _retry_policy(max_retries: int) -> RetryPolicy:
@@ -283,13 +315,21 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     the text it came from. The sheet keeps pandas' default name (``Sheet1``)
     and no index, as before.
 
+    The workbook is written in a temporary folder beside ``path`` and moved
+    over it when complete, so a write that fails leaves an earlier file as it
+    was. On Windows the folder takes the access rights of the one it is in, and
+    so does the workbook; :mod:`tempfile` would make it private to this user.
+
     Args:
         frame (pd.DataFrame): The data.
         path (Path): The destination ``.xlsx`` (or ``.xlsm``) file.
 
     Raises:
         ValueError: If the file name does not end in ``.xlsx`` or ``.xlsm``,
-            the message pandas gives when it has no Excel engine for a suffix.
+            the message pandas gives when it has no Excel engine for a suffix,
+            or if ``frame`` has more rows than a sheet holds.
+        OSError: If the folder of ``path`` does not exist or no folder may be
+            created in it.
     """
     # pandas picks an engine from the suffix and refuses others (".xls",
     # ".csv"); a fixed engine would write those as xlsx, so refuse them here.
@@ -297,13 +337,28 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     if ext not in _EXCEL_SUFFIXES:
         msg = f"No engine for filetype: '{ext}'"
         raise ValueError(msg)
-    with pd.ExcelWriter(path, engine="openpyxl") as writer:
-        frame.to_excel(writer, index=False)
-        for sheet in writer.sheets.values():
-            for row in sheet.iter_rows():
+    if len(frame) >= _EXCEL_ROWS:
+        msg = (
+            f"An Excel sheet holds {_EXCEL_ROWS - 1:,} rows below its header, not "
+            f"{len(frame):,}; use to_csv or to_parquet"
+        )
+        raise ValueError(msg)
+    if not path.parent.is_dir():
+        msg = f"Cannot save file into a non-existent directory: '{path.parent}'"
+        raise OSError(msg)
+    folder = path.with_name(f".census_trade-{secrets.token_hex(8)}")
+    folder.mkdir(mode=0o777 if os.name == "nt" else 0o700)
+    try:
+        whole = folder / path.name
+        with pd.ExcelWriter(whole, engine="openpyxl") as writer:
+            frame.to_excel(writer, index=False, sheet_name="Sheet1")
+            for row in writer.sheets["Sheet1"].iter_rows():
                 for cell in row:
                     if cell.data_type == "f":
                         cell.data_type = "s"
+        whole.replace(path)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 class _Plan(NamedTuple):
@@ -312,13 +367,17 @@ class _Plan(NamedTuple):
 
     Attributes:
         name (str): The validated endpoint.
-        wanted (list[str]): The requested variables.
+        wanted (list[str]): The variables the caller asked for (or the
+            defaults), the columns of the result.
+        flags (list[str]): The missing-value flags requested besides them,
+            read and then dropped.
         spans (list[str]): The ``time`` predicate of each yearly request.
         requests (list[list[tuple[str, str]]]): Each request's parameters.
     """
 
     name: str
     wanted: list[str]
+    flags: list[str]
     spans: list[str]
     requests: list[list[tuple[str, str]]]
 
@@ -364,6 +423,7 @@ class _CensusBase:
 
     # Set by wrapkit's base classes.
     _api_key: str | None
+    _snapshot: Snapshot | None
     _redact: ClassVar[RedactFilter]
 
     @property
@@ -388,9 +448,19 @@ class _CensusBase:
             value (str | None): The new key, or ``None`` for none.
         """
         self._api_key = value
-        self._redact.register(value)
+        self._mask_key(value)
 
-    def _resolve_key(self, api_key: str | None) -> str | None:  # ruff: ignore[unused-self] - a wrapkit hook
+    def _mask_key(self, key: str | None) -> None:
+        """
+        This method registers a key, and each line of one with a line break, with the redaction filter.
+
+        Args:
+            key (str | None): The key, or ``None`` for none.
+        """
+        for part in _key_parts(key):
+            self._redact.register(part)
+
+    def _resolve_key(self, api_key: str | None) -> str | None:
         """
         This method returns the key to use: the one given, else ``CENSUS_API_KEY``.
 
@@ -403,7 +473,9 @@ class _CensusBase:
         Returns:
             str | None: The key, or ``None`` (or ``""``) for none.
         """
-        return api_key or os.environ.get(_ENV_KEY)
+        key = api_key or os.environ.get(_ENV_KEY)
+        self._mask_key(key)
+        return key
 
     def _repr_fields(self) -> dict[str, object]:
         """
@@ -419,23 +491,30 @@ class _CensusBase:
         This method raises :class:`RuntimeError` for an error answer, with the key removed.
 
         Errors come back as plain text with a 4xx status. HTTP 204 and an
-        empty body pass whatever the status: they mean "no rows".
+        empty body pass whatever the status: they mean "no rows". With a
+        status of 300 or more a warning says so, as it can be an outage.
 
         Args:
             resp (requests.Response | httpx.Response): The answer.
-            label (str): The request's path (unused: the message names the
-                status).
+            label (str): The request's path.
 
         Raises:
             RuntimeError: On an error status with a body.
         """
-        del label
-        if _no_rows(resp):
-            return
         status = resp.status_code
+        if _no_rows(resp):
+            if status >= 300:  # ruff: ignore[magic-value-comparison] - neither an answer nor "no rows" (204)
+                _log.warning(
+                    "%s: HTTP %d without a body is read as no rows; it can also be "
+                    "an outage or a refused key, so check a period that has some",
+                    label,
+                    status,
+                )
+            return
         if status >= 400:  # ruff: ignore[magic-value-comparison] - HTTP error range
-            body = resp.text.strip()[:300]
-            msg = _redact(f"Census API error (HTTP {status}): {body}", self._api_key)
+            # Masked before it is cut, as a part of the key would not be found.
+            body = _redact(resp.text.strip(), self._api_key)[:300]
+            msg = f"Census API error (HTTP {status}): {body}"
             raise RuntimeError(msg)
 
     def _decode_json(
@@ -462,13 +541,14 @@ class _CensusBase:
         try:
             payload: _Payload = resp.json()
         except ValueError:
-            body = resp.text.strip()[:300]
-            msg = _redact(
-                f"Census API returned a non-JSON response (often an invalid API key): {body}",
-                self._api_key,
-            )
-            raise RuntimeError(msg) from None
-        return payload
+            # Raised below, outside this block: the parser's error keeps the
+            # whole answer, which can quote the key, and would stay attached.
+            pass
+        else:
+            return payload
+        body = _redact(resp.text.strip(), self._api_key)[:300]
+        msg = f"Census API returned a non-JSON response (often an invalid API key): {body}"
+        raise RuntimeError(msg)
 
     def _failure(self, exc: Exception) -> RuntimeError:
         """
@@ -489,13 +569,20 @@ class _CensusBase:
         """
         This method returns the ``key`` parameter, checking that a key is configured.
 
+        A client that replays a wrapkit snapshot sends nothing, so it needs no
+        key: without one it gets wrapkit's placeholder, which the snapshot
+        leaves out of a request's name like any key.
+
         Returns:
             list[tuple[str, str]]: A one-element list with the ``key`` pair.
 
         Raises:
-            ValueError: If no API key was configured.
+            ValueError: If no API key was configured and the query would be
+                sent to the API.
         """
         if not self.api_key:
+            if self._snapshot is not None and self._snapshot.replaying:
+                return [("key", REPLAY_KEY)]
             msg = (
                 "No Census API key configured. Pass api_key=... or set the "
                 f"{_ENV_KEY} environment variable. Register for a free key at "
@@ -619,8 +706,8 @@ class _CensusBase:
                 :meth:`CensusTrade.get_data`.
 
         Returns:
-            _Plan: The endpoint, the requested variables, the time spans and
-            each span's parameters.
+            _Plan: The endpoint, the requested variables, the flags of their
+            quantities, the time spans and each span's parameters.
         """
         name = self._check_endpoint(endpoint)
         if variables is None:
@@ -638,11 +725,46 @@ class _CensusBase:
             filters.append(("CTY_CODE", str(country)))
         filters += [(k, str(v)) for k, v in (predicates or {}).items()]
         spans = _time_chunks(start, end or start)
+        flags = self._extra_flags(name, wanted, [k for k, _ in filters])
+        get = ",".join([*wanted, *flags])
         requests_ = [
-            [("get", ",".join(wanted)), *filters, ("time", span), *self._key_params()]
+            [("get", get), *filters, ("time", span), *self._key_params()]
             for span in spans
         ]
-        return _Plan(name, wanted, spans, requests_)
+        return _Plan(name, wanted, flags, spans, requests_)
+
+    @staticmethod
+    def _extra_flags(
+        name: str, wanted: Sequence[str], predicates: Sequence[str]
+    ) -> list[str]:
+        """
+        This method lists the missing-value flags to request with a query's quantities.
+
+        The API sends ``0`` for a quantity it does not have, and only the
+        quantity's flag tells that from a true zero.
+
+        Args:
+            name (str): The validated endpoint.
+            wanted (Sequence[str]): The requested variables.
+            predicates (Sequence[str]): The names of the filters, which the
+                API returns as well.
+
+        Returns:
+            list[str]: The flags that the query does not name itself, as many
+            as the API's limit of variables leaves room for.
+        """
+        named = {*wanted, *predicates}
+        flags = [f for f in _quantity_flags(wanted) if f not in named]
+        room = max(0, _MAX_VARIABLES - len(wanted))
+        if flags[room:]:
+            _log.warning(
+                "%s: a query takes %d variables, so %s cannot be checked for "
+                "missing values: a 0 in it may stand for one; request fewer variables",
+                name,
+                _MAX_VARIABLES,
+                ", ".join(f.removesuffix("_FLAG") for f in flags[room:]),
+            )
+        return flags[:room]
 
     @staticmethod
     def _assemble(
@@ -680,9 +802,24 @@ class _CensusBase:
             frames.append(chunk)
         frames = [f for f in frames if not f.empty]
         if not frames:
-            frame = pd.DataFrame(columns=["date", *plan.wanted])
+            # The API returns every predicate (``time`` included) as a column
+            # too, so a frame without rows gets the columns of one with rows.
+            predicates = [k for k, _ in plan.requests[0] if k not in {"get", "key"}]
+            columns = dict.fromkeys(["date", *plan.wanted, *predicates])
+            frame = pd.DataFrame(columns=list(columns))
         else:
-            frame = _tidy(pd.concat(frames, ignore_index=True))
+            stacked = pd.concat(frames, ignore_index=True)
+            split = _rows_split_by_flags(stacked, plan.flags)
+            if split:
+                _log.warning(
+                    "%s: %d rows have the codes and month of another row and differ "
+                    "from it in the missing-value flag, which is not returned. They "
+                    "may be parts of one row: name the code that tells them apart, "
+                    "or the flag, in variables before you add them up",
+                    plan.name,
+                    split,
+                )
+            frame = _tidy(_blank_missing_quantities(stacked, plan.flags))
             if countries_only:
                 frame = drop_aggregates(frame)
         _log.info(
@@ -1064,6 +1201,9 @@ class CensusTrade(_CensusBase, BaseClient):
         flags are not part of the key. Each fetched row must have its own key, or a
         :class:`ValueError` is raised (a custom ``variables`` list without the
         commodity code, on a query that does not name one, can break this).
+        Tidy rows held with a level and asked without one, or the reverse,
+        raise :class:`ValueError` too. In the default shape every fetched row
+        counts as new when the held ones lack one of the key columns.
 
         Args:
             existing (pd.DataFrame | str | Path): The rows held, or a CSV of
@@ -1079,6 +1219,8 @@ class CensusTrade(_CensusBase, BaseClient):
         fresh = self._get_frame(endpoint, **kwargs)
         _check_unique_keys(fresh)
         held = _coerce_existing(existing, fresh)
+        name = "existing" if isinstance(existing, pd.DataFrame) else str(existing)
+        _check_levels(held, fresh, name)
         new = _select_new(fresh, held, include_revisions=include_revisions)
         _log.info(
             "%s: %d new/revised rows versus the existing extract", endpoint, len(new)
@@ -1091,18 +1233,21 @@ class CensusTrade(_CensusBase, BaseClient):
         """
         This method creates or updates a CSV with new and revised rows.
 
-        The first run (no file yet) writes the whole extract. Later runs fetch
+        The first run (no file yet, or one that holds a header only) writes
+        the whole extract. Later runs fetch
         the query again and upsert on the row key (see
         :meth:`new_observations`): revised values overwrite the stored ones,
         new rows are added and rows the fresh pull does not cover are kept. If
-        nothing changed the file is left untouched. Works in the default and
+        nothing changed, or the API has no rows for the period asked for, the
+        file is left untouched. Works in the default and
         the ``tidy=True`` shape (use the same one on every run: a CSV in the
         other shape raises :class:`ValueError`). A query whose rows do not
         each have their own key (see :meth:`new_observations`) raises too, as
         does a stored file with several rows for one key (earlier versions
         wrote these for queries with ``LAST_UPDATE`` or a ``*_FLAG``
         variable; delete it and run again over the whole period), and
-        a stored file with other columns (another ``variables`` list) raises
+        a stored file with other columns than the rows fetched (another
+        ``variables`` list) raises
         ``wrapkit.incremental.SchemaChangeError``. The file is written through
         wrapkit's ``update_frame``, so the same extract has the same bytes on
         every run.
@@ -1123,7 +1268,14 @@ class CensusTrade(_CensusBase, BaseClient):
         _check_unique_keys(fresh)
         target.parent.mkdir(parents=True, exist_ok=True)
         _check_shape(target, fresh)
-        _check_stored_keys(target, fresh)
+        _check_stored(target, fresh)
+        if not _holds_rows(target):
+            # A run that found no rows left a header, or nothing: this is
+            # still the first run, and that header must not fix the columns.
+            target.unlink(missing_ok=True)
+        elif fresh.empty:
+            _log.info("%s is already up to date", target)
+            return fresh
         result = update_frame(
             target,
             fresh,

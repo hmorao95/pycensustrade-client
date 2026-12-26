@@ -6,17 +6,28 @@ Pure helpers with no HTTP.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import re  # For spotting quantity columns
 from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
 import pandas as pd  # For building typed frames
 from wrapkit.frames import as_polars  # For the lazy polars conversion
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence  # For the flag list's type
+
     import polars as pl  # For the polars return type
 
 
 # Numeric fields end in one of these suffixes (monthly and year-to-date values).
 _NUMERIC_SUFFIXES = ("_MO", "_YR")
+
+# The quantities of the HS endpoints (GEN_QY1_MO, CON_QY2_YR, QTY_1_MO...). The
+# API sends "0" both for a true zero and for a quantity it does not have, and
+# tells them apart only in the variable <quantity>_FLAG: "M" marks a missing
+# value, a blank a true zero (Guide to International Trade Datasets, "Missing
+# Value Flags").
+_QUANTITY = re.compile(r"(?:(?:GEN|CON)_QY[12]|QTY_[12])_(?:MO|YR)")
+_MISSING = "M"
 
 # Distribution name, for the hint when the optional polars extra is missing.
 _DIST_NAME = "pycensustrade-client"
@@ -40,6 +51,71 @@ def _rows_to_frame(rows: list[list[str]]) -> pd.DataFrame:
         return pd.DataFrame()
     frame = pd.DataFrame(rows[1:], columns=rows[0])
     return frame.loc[:, ~frame.columns.duplicated()]
+
+
+def _quantity_flags(names: Sequence[str]) -> list[str]:
+    """
+    This function lists the missing-value flags of the quantities among some variables.
+
+    Args:
+        names (Sequence[str]): Variable names.
+
+    Returns:
+        list[str]: ``<quantity>_FLAG`` for each quantity, in order.
+    """
+    return [f"{n}_FLAG" for n in dict.fromkeys(names) if _QUANTITY.fullmatch(n)]
+
+
+def _blank_missing_quantities(
+    frame: pd.DataFrame, added: Sequence[str]
+) -> pd.DataFrame:
+    """
+    This function makes the quantities that the API marks as missing missing values.
+
+    Args:
+        frame (pd.DataFrame): The raw string frame, with the flag columns.
+        added (Sequence[str]): The flags that were requested for this purpose
+            only; their columns are dropped.
+
+    Returns:
+        pd.DataFrame: The rows, with no value where the flag is ``M``. A zero
+        without that flag is kept.
+    """
+    out = frame.copy()
+    for flag in _quantity_flags([str(c) for c in frame.columns]):
+        if flag in frame.columns:
+            mark = frame[flag].astype("string").str.strip()
+            quantity = flag.removesuffix("_FLAG")
+            out[quantity] = out[quantity].mask((mark == _MISSING).fillna(value=False))
+    return out.drop(columns=[c for c in added if c in out.columns])
+
+
+def _rows_split_by_flags(frame: pd.DataFrame, added: Sequence[str]) -> int:
+    """
+    This function counts the rows that only a flag to be dropped tells from another row.
+
+    The guide to the API lists the variables that break its records down, and
+    the flags are not among them, so there should be none. If the API did
+    split a row by its flag, the parts would look like the same row twice.
+
+    Args:
+        frame (pd.DataFrame): The raw string frame, with the flag columns.
+        added (Sequence[str]): The flags that will be dropped.
+
+    Returns:
+        int: How many rows more there are than codes and months, counting rows
+        that agree in the flags as well once.
+    """
+    flags = [c for c in added if c in frame.columns]
+    codes = [
+        str(c)
+        for c in frame.columns
+        if not str(c).endswith((*_NUMERIC_SUFFIXES, "_FLAG"))
+    ]
+    if not flags or not codes:
+        return 0
+    text = frame[[*codes, *flags]].fillna("")
+    return int((~text.duplicated()).sum() - (~text.duplicated(codes)).sum())
 
 
 def _tidy(frame: pd.DataFrame) -> pd.DataFrame:

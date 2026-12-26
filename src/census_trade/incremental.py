@@ -13,6 +13,7 @@ from pathlib import Path  # For the CSV paths
 from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
 import pandas as pd  # For reading, comparing and merging frames
+from wrapkit.incremental import SchemaChangeError  # For a file with other columns
 
 from census_trade.tidy import (
     _is_label,  # For spotting label columns
@@ -44,7 +45,7 @@ def _is_tidy(frame: pd.DataFrame) -> bool:
 
 def _is_flag(column: object) -> bool:
     """
-    This function tells whether a column flags a measure (``GEN_QY1_MO_FLAG``, a true zero).
+    This function tells whether a column flags a measure (``GEN_QY1_MO_FLAG``: ``M`` for missing).
 
     Args:
         column (object): A column name, in either shape's spelling.
@@ -207,9 +208,105 @@ def _check_unique_keys(fresh: pd.DataFrame) -> None:
         raise ValueError(msg)
 
 
-def _check_stored_keys(path: Path, fresh: pd.DataFrame) -> None:
+def _series_levels(frame: pd.DataFrame, series: Sequence[str]) -> pd.DataFrame:
     """
-    This function refuses a stored CSV that holds several rows for one key.
+    This function lists the classification levels that each series of a tidy frame is stored with.
+
+    Args:
+        frame (pd.DataFrame): Tidy rows.
+        series (Sequence[str]): The columns that identify a series: the row
+            key without ``date`` and ``commodity_level``.
+
+    Returns:
+        pd.DataFrame: One row per series and level: ``series`` (its key),
+        ``code`` and ``level`` (``""`` where the row has none). Rows without a
+        commodity code are left out, as nothing tells whether two of them are
+        the same series.
+    """
+    rows = frame[[*series, "commodity_level"]].drop_duplicates()
+    code = rows["commodity_code"].astype("string").str.strip().fillna("")
+    level = rows["commodity_level"].astype("string").str.strip().fillna("")
+    out = pd.DataFrame(
+        {"series": _row_keys(rows, series), "code": code, "level": level}
+    )
+    return out[(code != "").to_numpy()]
+
+
+def _check_levels(held: pd.DataFrame, fresh: pd.DataFrame, name: str) -> None:
+    """
+    This function refuses tidy rows of one series with and without its classification level.
+
+    The API returns ``COMM_LVL`` only when it is a filter (``level``) or a
+    requested variable. The tidy shape keeps the column either way, blank when
+    the query did not have it, so the same observation fetched once with and
+    once without it has two keys and would be stored twice.
+
+    Args:
+        held (pd.DataFrame): The rows held.
+        fresh (pd.DataFrame): The rows just fetched.
+        name (str): What the message calls the rows held.
+
+    Raises:
+        ValueError: If a series held has its level in some rows only, or if
+            the fetched rows of a series have one and the held ones do not, or
+            the reverse.
+    """
+    key = _row_key_columns(fresh)
+    if not (_is_tidy(held) and _is_tidy(fresh) and set(key) <= set(held.columns)):
+        return
+    series = [c for c in key if c not in {"date", "commodity_level"}]
+    stored, asked = _series_levels(held, series), _series_levels(fresh, series)
+    given = stored[stored["level"] != ""]
+    blank = stored[stored["level"] == ""]
+    mixed = given[given["series"].isin(blank["series"])]
+    if not mixed.empty:
+        msg = (
+            f"{name} holds commodity {_some(mixed['code'])} both with and without "
+            "a commodity_level, left by updates once with and once without level, "
+            "so it can hold the same observation twice. Fetch the whole period "
+            "again with the same level on every run (for a CSV: delete the file "
+            "and run update_csv)"
+        )
+        raise ValueError(msg)
+    lost = given[given["series"].isin(asked.loc[asked["level"] == "", "series"])]
+    gained = asked[(asked["level"] != "") & asked["series"].isin(blank["series"])]
+    if not lost.empty:
+        msg = (
+            f"{name} holds commodity {_some(lost['code'])} with a commodity_level "
+            "and the rows just fetched have none, so each observation would be "
+            f"held twice; pass level as before ({_some(lost['level'])})"
+        )
+        raise ValueError(msg)
+    if not gained.empty:
+        msg = (
+            f"{name} holds commodity {_some(gained['code'])} without a "
+            "commodity_level and the rows just fetched have one "
+            f"({_some(gained['level'])}), so each observation would be held "
+            "twice; leave out level (and COMM_LVL in variables), as before"
+        )
+        raise ValueError(msg)
+
+
+def _some(values: pd.Series) -> str:
+    """
+    This function names the first few distinct values of a column for a message.
+
+    Args:
+        values (pd.Series): Text values.
+
+    Returns:
+        str: Up to three of them, with ``...`` when there are more.
+    """
+    names = [str(v) for v in values.unique()]
+    return ", ".join([*names[:3], *(["..."] if names[3:] else [])])
+
+
+def _check_stored(path: Path, fresh: pd.DataFrame) -> None:
+    """
+    This function refuses a stored CSV that the fetched rows cannot update.
+
+    A file with other columns comes from another query. The key of its rows is
+    then not the fetched rows' key, so the columns are compared first.
 
     Earlier versions keyed rows on ``LAST_UPDATE`` and the flags too, and so
     stored a revised row next to the one it replaced. The update would keep
@@ -217,17 +314,37 @@ def _check_stored_keys(path: Path, fresh: pd.DataFrame) -> None:
     current one.
 
     Args:
-        path (Path): The CSV; a missing or empty file passes, and so does one
-            without the key columns (``update_frame`` refuses it).
+        path (Path): The CSV; one that is missing, empty or without rows
+            passes, and so does one with other columns when nothing was
+            fetched.
         fresh (pd.DataFrame): The rows just fetched, for the shape.
 
     Raises:
-        ValueError: If two stored rows share a key.
+        SchemaChangeError: If the file has other columns than ``fresh``.
+        ValueError: If two stored rows share a key, or as
+            :func:`_check_levels` does.
     """
-    stored = _read_existing(path, fresh)
-    keys = _row_key_columns(fresh)
-    if not set(keys) <= set(stored.columns):
+    if not _holds_rows(path):
         return
+    stored = _read_existing(path, fresh)
+    more = [str(c) for c in stored.columns if c not in fresh.columns]
+    fewer = [str(c) for c in fresh.columns if c not in stored.columns]
+    if more or fewer:
+        if fresh.empty:
+            return
+        differences = " and ".join(
+            f"{verb} {', '.join(columns)}"
+            for verb, columns in (("also holds", more), ("lacks", fewer))
+            if columns
+        )
+        msg = (
+            f"{path} was made with another query: compared with the rows just "
+            f"fetched it {differences}. Pass the variables, level and predicates "
+            "it was made with, or write to another file."
+        )
+        raise SchemaChangeError(msg)
+    _check_levels(stored, fresh, str(path))
+    keys = _row_key_columns(fresh)
     repeated = int(_row_keys(stored, keys).duplicated().sum())
     if repeated:
         msg = (
@@ -272,12 +389,29 @@ def _select_new(
     return fresh.loc[selected].reset_index(drop=True)
 
 
+def _holds_rows(path: Path) -> bool:
+    """
+    This function tells whether a stored CSV holds any row.
+
+    Args:
+        path (Path): The CSV.
+
+    Returns:
+        bool: ``False`` for a missing file, an empty one and one that holds a
+        header only (what a query without rows leaves).
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    return not pd.read_csv(path, nrows=1, dtype=str).empty
+
+
 def _check_shape(path: Path, fresh: pd.DataFrame) -> None:
     """
     This function refuses a stored CSV in the other shape than the fresh rows.
 
     Args:
-        path (Path): The CSV; a missing or empty file passes.
+        path (Path): The CSV; one that is missing, empty or without rows
+            passes.
         fresh (pd.DataFrame): The rows just fetched, for the shape.
 
     Raises:
@@ -285,7 +419,7 @@ def _check_shape(path: Path, fresh: pd.DataFrame) -> None:
             file updated without ``tidy=True``, or the reverse): merging the
             two would collapse the stored rows and rewrite the file.
     """
-    if not path.exists() or path.stat().st_size == 0:
+    if not _holds_rows(path):
         return
     stored_tidy = _is_tidy(pd.read_csv(path, nrows=0))
     if stored_tidy != _is_tidy(fresh):
@@ -342,10 +476,10 @@ def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
 
     Returns:
         pd.DataFrame: The rows held; empty (with ``fresh``'s columns) if the
-        file is missing or empty. A file in the other shape than ``fresh``
-        raises ``ValueError`` (see :func:`_check_shape`).
+        file is missing, empty or without rows. A file in the other shape than
+        ``fresh`` raises ``ValueError`` (see :func:`_check_shape`).
     """
-    if not path.exists() or path.stat().st_size == 0:
+    if not _holds_rows(path):
         return fresh.iloc[0:0]
     _check_shape(path, fresh)
     # Only a blank cell is missing, so codes such as "NA" or "NULL" stay text.

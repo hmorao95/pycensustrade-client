@@ -530,6 +530,28 @@ def test_async_matches_sync() -> None:
     assert len(AsyncCensusTrade.endpoints()) == 6
 
 
+def test_async_marks_missing_quantities() -> None:
+    """This function checks that the async client asks for the flag and returns no zero for a missing quantity."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """This function answers with the variables asked for, the quantity marked missing."""
+        values = {"GEN_QY1_MO": "0", "GEN_QY1_MO_FLAG": "M", "CTY_CODE": "0003"}
+        asked = request.url.params["get"].split(",")
+        rows = [[*asked, "time"], [*(values[name] for name in asked), "2024-01"]]
+        return httpx.Response(200, json=rows)
+
+    async def main() -> pd.DataFrame:
+        """This function asks for a country's quantity."""
+        async with _async(handle) as ct:
+            return await ct.get_data(
+                "imports/hs", variables="CTY_CODE,GEN_QY1_MO", start="2024-01"
+            )
+
+    frame = run(main())
+    assert list(frame.columns) == ["date", "CTY_CODE", "GEN_QY1_MO", "time"]
+    assert frame["GEN_QY1_MO"].isna().tolist() == [True]
+
+
 def test_async_concurrency_limit() -> None:
     """This function checks that at most max_concurrency yearly requests are in flight, and more than one."""
     state = {"now": 0, "peak": 0}

@@ -20,7 +20,12 @@ from census_trade.cli import (
     _keep_codes_as_text,  # For the code-as-text setup
     main,  # For the console entry point
 )
-from tests.conftest import _DATA_ROUTES, _client  # For a client on the fake API
+from tests.conftest import (
+    _DATA_ROUTES,  # For the canned data routes
+    _client,  # For a client on the fake API
+    _record,  # For made-up records
+    _table_client,  # For a client that answers from records, like the API
+)
 
 if TYPE_CHECKING:
     from pathlib import Path  # For the temporary output paths
@@ -230,6 +235,55 @@ def test_main_keeps_codes_as_text(monkeypatch: pytest.MonkeyPatch) -> None:
     main()
     assert calls[-1]["commodity"] == "00000"
     assert calls[-1]["country"] == "0003"
+
+
+@pytest.mark.parametrize("shape", [[], ["--tidy"]])
+def test_update_csv_command_run_before_and_after_a_month_is_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: list[str],
+) -> None:
+    """This function checks the command on a month without rows, then with them, and that codes keep their zeros."""
+    records: list[dict[str, str]] = []
+    monkeypatch.setattr("census_trade.cli.CensusTrade", lambda: _table_client(records))
+    path = tmp_path / "food.csv"
+
+    def update(month: str) -> str:
+        """This function runs the command for one month and returns what it printed."""
+        words = ["update-csv", str(path), "--endpoint", "imports/hs", *shape]
+        codes = ["--commodity", "01", "--level", "HS2", "--country", "0003"]
+        monkeypatch.setattr(sys, "argv", ["x", *words, *codes, "--start", month])
+        main()
+        return capsys.readouterr().out
+
+    assert "Wrote 0 new/revised rows" in update("2024-01")
+    records.append(_record("2024-01", "0003", I_COMMODITY="01", COMM_LVL="HS2"))
+    assert "Wrote 0 new/revised rows" not in update("2024-01")
+    before = path.read_bytes()
+    assert "Wrote 0 new/revised rows" in update("2024-02")
+    assert path.read_bytes() == before
+    stored = pd.read_csv(path, dtype=str)
+    names = ["commodity_code", "country_code"] if shape else ["I_COMMODITY", "CTY_CODE"]
+    assert stored[names].drop_duplicates().to_numpy().tolist() == [["01", "0003"]]
+
+
+def test_a_request_that_was_not_recorded_is_a_short_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """This function checks that replaying a snapshot without the request says so, without a traceback."""
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "replay")
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT_DIR", str(tmp_path))
+    words = ["x", "get-data", "imports/hs", "--start", "2024-01"]
+    monkeypatch.setattr(sys, "argv", words)
+    with pytest.raises(SystemExit) as info:
+        main()
+    assert info.value.code == 1
+    shown = capsys.readouterr().err
+    assert "Error: The snapshot" in shown
+    assert "Record the snapshot again" in shown
+    assert "Traceback" not in shown
 
 
 def test_configure_logging_rejects_unknown_level() -> None:

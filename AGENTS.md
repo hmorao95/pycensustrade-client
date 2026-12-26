@@ -57,14 +57,19 @@ that sets its own User-Agent keeps it, as before; each `__init__` sets
 keep the API's behaviour: `_resolve_key` (an empty `api_key` also falls back
 to `CENSUS_API_KEY`), `_repr_fields` (`api_key=set|missing`), `_check` and
 `_decode_json` (HTTP 204 or an empty body is "no rows"; errors and non-JSON
-answers raise `RuntimeError` with the key removed). `_request` turns a
+answers raise `RuntimeError` with the key removed; an error status without a
+body is "no rows" too, with a warning). `_request` turns a
 transport error into `RuntimeError` ("Request to the Census API failed").
 `tests/conftest.py` lifts the limit (the classes' `rate_limit`) for tests that
 do not request the `provider_limit` fixture. The wrapper keeps `_redact`, the
 tidy reshaping (its `variable` column and sort order), the `new_observations`
 helpers (their own key, NaN and CSV-reading rules; `update_csv` runs on
 `wrapkit.incremental.update_frame` with the same key, compared columns and
-sort order), `to_excel` (default sheet name)
+sort order), `to_excel` (default sheet name; written in a folder made beside the
+file and moved into place, never with `tempfile`, whose folders are private on
+Windows), the missing quantities (`_plan`
+requests `<quantity>_FLAG` with each quantity, `_assemble` blanks those marked
+`M` and drops the flags the caller did not name)
 and the code parser `_code_text` (it keeps codes as raw text).
 
 ## Setup

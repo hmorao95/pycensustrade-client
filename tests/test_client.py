@@ -8,17 +8,34 @@ every code path below :meth:`CensusTrade._request` runs for real.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import asyncio  # For running the async client
 import logging  # For capturing log lines at DEBUG and INFO
+import os  # For telling how to read access rights
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - For icacls, a Windows program
 import time  # For patching out throttle sleeps
-from typing import TYPE_CHECKING  # For imports needed only by the type checker
+from pathlib import Path  # For the output paths and a refused folder
+from typing import (
+    Any,  # For the keyword arguments of a query
+    override,  # For the canned adapter's methods
+)
+from urllib.parse import quote  # For a key as a URL writes it
 
 import pandas as pd  # For timestamps, dtype checks and frame comparison
 import pytest  # For monkeypatching, log capture and raises
 import requests  # For a real session and connection errors
 from openpyxl import load_workbook  # For reading back the Excel workbook
+from openpyxl.utils.exceptions import (
+    IllegalCharacterError,  # For a value Excel cannot hold
+)
+from requests.adapters import BaseAdapter  # For answering a real session
+from wrapkit.snapshot import SnapshotMiss  # For a request that was not recorded
 
-from census_trade import CensusTrade  # For the client under test
-from census_trade.client import _USER_AGENT, _redact  # For the User-Agent and redaction
+from census_trade import AsyncCensusTrade, CensusTrade  # For the clients under test
+from census_trade.client import (
+    _USER_AGENT,  # For the package User-Agent
+    _redact,  # For the redaction of a message
+    _write_excel,  # For writing a workbook from a frame
+)
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from tests.conftest import (
     _DATA_ROUTES,  # For the canned data routes
@@ -26,10 +43,9 @@ from tests.conftest import (
     _client,  # For a client on the fake API
     _FakeResponse,  # For canned answers
     _FakeSession,  # For an empty fake session
+    _record,  # For made-up records
+    _table_client,  # For a client that answers from records, like the API
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path  # For the temporary file paths
 
 
 def test_get_data_year_alone_is_the_whole_year(tmp_path: Path) -> None:
@@ -43,6 +59,24 @@ def test_redact() -> None:
     """This function checks that the key is replaced; text without a secret is unchanged."""
     assert _redact(f"url?key={_KEY}&x=1", _KEY) == "url?key=***&x=1"
     assert _redact("plain", None) == "plain"
+
+
+@pytest.mark.parametrize(
+    "key", ["first-line-1234\nsecond+line/5678", "first-line-1234\r\n"]
+)
+def test_redact_a_key_pasted_with_a_line_break(
+    key: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that each line of such a key is masked, also as a URL writes it."""
+    quoted = "Key first-line-1234 or second+line/5678 (key=second%2Bline%2F5678) is not valid"
+    ct = CensusTrade(key, session=_FakeSession({}))  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        logging.getLogger("census_trade").debug("answer: %s", quoted)
+    assert ct.api_key == key
+    for text in (_redact(quoted, key), caplog.text):
+        for line in key.split():
+            assert line not in text
+            assert quote(line, safe="") not in text
 
 
 # --------------------------------------------------------------------------- #
@@ -133,7 +167,123 @@ def test_no_rows_gives_an_empty_frame(tmp_path: Path) -> None:
     ct, _ = _client({})
     frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2020-01")
     assert frame.empty
-    assert list(frame.columns) == ["date", "GEN_VAL_MO"]
+    assert list(frame.columns) == ["date", "GEN_VAL_MO", "time"]
+
+
+# The first quantity of each HS endpoint, with its value and commodity columns.
+_QUANTITIES = [
+    ("imports/hs", "GEN_QY1_MO", "GEN_VAL_MO"),
+    ("exports/hs", "QTY_1_MO", "ALL_VAL_MO"),
+]
+
+
+@pytest.mark.parametrize(("endpoint", "quantity", "value"), _QUANTITIES)
+def test_a_quantity_marked_missing_is_not_zero(
+    endpoint: str, quantity: str, value: str
+) -> None:
+    """This function checks that the API's 0 is a missing quantity with flag M and zero without it."""
+    flag = f"{quantity}_FLAG"
+    client = _table_client(
+        [
+            _record("2024-01"),
+            _record("2024-02", **{quantity: "0", flag: "M"}),
+            _record("2024-03", **{quantity: "0"}),
+        ]
+    )
+    wide = client.get_data(endpoint, start="2024-01", end="2024-03")
+    assert wide[quantity].isna().tolist() == [False, True, False]
+    assert wide[quantity].dropna().tolist() == [250, 0]
+    assert wide[value].tolist() == [1000, 1000, 1000]
+    assert wide["UNIT_QY1"].tolist() == ["KG", "KG", "KG"]
+    # The flag is asked for without being added to the columns.
+    assert not [c for c in wide.columns if "FLAG" in c]
+    long = client.get_data(endpoint, start="2024-01", end="2024-03", tidy=True)
+    assert not [c for c in long.columns if "flag" in c]
+    held = long[long["variable"] == quantity].set_index("date")["value"]
+    assert held.isna().tolist() == [False, True, False]
+    assert held.dropna().tolist() == [250.0, 0.0]
+    assert long.loc[long["variable"] == value, "value"].tolist() == [1000.0] * 3
+
+
+@pytest.mark.parametrize("how", ["variable", "predicate"])
+def test_a_requested_flag_stays_beside_the_missing_quantity(how: str) -> None:
+    """This function checks that a flag the caller names is returned, once, with the quantity missing."""
+    client = _table_client([_record("2024-01", GEN_QY1_MO="0", GEN_QY1_MO_FLAG="M")])
+    wanted = ["CTY_CODE", "GEN_QY1_MO"]
+    frame = client.get_data(
+        "imports/hs",
+        variables=[*wanted, "GEN_QY1_MO_FLAG"] if how == "variable" else wanted,
+        predicates={"GEN_QY1_MO_FLAG": "M"} if how == "predicate" else None,
+        start="2024-01",
+    )
+    assert list(frame.columns) == ["date", *wanted, "GEN_QY1_MO_FLAG", "time"]
+    assert frame["GEN_QY1_MO"].isna().all()
+    assert frame["GEN_QY1_MO_FLAG"].tolist() == ["M"]
+
+
+def test_rows_that_only_the_dropped_flag_tells_apart_are_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a row the API splits by the flag is not returned twice without a warning."""
+    parts = [
+        _record("2024-01", GEN_VAL_MO="600"),
+        _record("2024-01", GEN_VAL_MO="400", GEN_QY1_MO="0", GEN_QY1_MO_FLAG="M"),
+    ]
+    whole = [
+        _record("2024-01"),
+        _record("2024-02", GEN_QY1_MO="0", GEN_QY1_MO_FLAG="M"),
+    ]
+    query: dict[str, Any] = {"start": "2024-01", "end": "2024-02"}
+    assert len(_table_client(parts).get_data("imports/hs", **query)) == 2
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "imports/hs: 1 rows" in warnings[0]
+    caplog.clear()
+    # No warning for rows of their own, nor when the caller sees the flag.
+    named = "CTY_CODE,GEN_QY1_MO,GEN_QY1_MO_FLAG"
+    assert len(_table_client(whole).get_data("imports/hs", **query)) == 2
+    seen = _table_client(parts).get_data("imports/hs", variables=named, **query)
+    assert seen["GEN_QY1_MO_FLAG"].tolist() == ["", "M"]
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_every_quantity_is_requested_with_its_flag() -> None:
+    """This function checks which flags are requested: one for each quantity, none for other measures."""
+    ct, session = _client({})
+    ct.get_data(
+        "imports/hs",
+        variables="GEN_QY1_MO,CON_QY2_YR,CON_QY2_YR_FLAG,UNIT_QY1,GEN_VAL_MO,VES_WGT_MO",
+        start="2024",
+    )
+    ct.get_data("exports/hs", variables=["QTY_1_YR", "QTY_2_MO"], start="2024")
+    ct.get_data("imports/naics", start="2024")
+    asked = [
+        [v for v in dict(p)["get"].split(",") if v.endswith("_FLAG")]
+        for _, p in session.calls
+    ]
+    assert asked == [
+        ["CON_QY2_YR_FLAG", "GEN_QY1_MO_FLAG"],
+        ["QTY_1_YR_FLAG", "QTY_2_MO_FLAG"],
+        [],
+    ]
+
+
+def test_flags_stay_within_the_variable_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a list near the API's 50 variables is still sent, with a warning."""
+    ct, session = _client({})
+    others = [f"X{n}" for n in range(47)]
+    ct.get_data("exports/hs", variables=[*others, "QTY_1_MO", "QTY_2_MO"], start="2024")
+    sent = dict(session.calls[0][1])["get"].split(",")
+    assert len(sent) == 50
+    assert sent[-1] == "QTY_1_MO_FLAG"
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "QTY_2_MO" in warnings[0]
+    assert "QTY_1_MO" not in warnings[0]
+    ct.get_data("exports/hs", variables=[*others, *"ABCD", "QTY_1_MO"], start="2024")
+    assert len(dict(session.calls[1][1])["get"].split(",")) == 52
 
 
 def test_missing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,11 +357,15 @@ def test_key_assigned_later_is_masked(caplog: pytest.LogCaptureFixture) -> None:
     assert "key is ***" in caplog.text
 
 
-def test_error_status_without_a_body_means_no_rows() -> None:
-    """This function checks that an empty answer is "no rows" whatever its status, as before."""
-    ct, _ = _client({("imports/hs", "*"): _FakeResponse(404, "")})
+@pytest.mark.parametrize(("status", "warned"), [(404, True), (302, True), (204, False)])
+def test_error_status_without_a_body_means_no_rows(
+    status: int, caplog: pytest.LogCaptureFixture, *, warned: bool
+) -> None:
+    """This function checks that an empty answer is "no rows" whatever its status, with a warning if it is not 2xx."""
+    ct, _ = _client({("imports/hs", "*"): _FakeResponse(status, "")})
     frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2024-01")
     assert frame.empty
+    assert (f"imports/hs: HTTP {status} without a body" in caplog.text) == warned
 
 
 def test_own_session_is_closed() -> None:
@@ -228,6 +382,9 @@ def test_own_session_is_closed() -> None:
     [
         (_FakeResponse(400, f"error: unknown variable 'XYZ' key={_KEY}"), "HTTP 400"),
         (_FakeResponse(200, f"<html>Invalid Key {_KEY}</html>"), "non-JSON"),
+        # The message is cut at 300 characters, here in the middle of the key.
+        (_FakeResponse(400, "x" * 295 + _KEY), "HTTP 400"),
+        (_FakeResponse(200, "x" * 295 + _KEY), "non-JSON"),
     ],
 )
 def test_errors_never_reveal_the_key(
@@ -237,7 +394,10 @@ def test_errors_never_reveal_the_key(
     ct, _ = _client({("imports/hs", "*"): response})
     with pytest.raises(RuntimeError, match=match) as info:
         ct.get_data("imports/hs", start="2024-01")
-    assert _KEY not in str(info.value)
+    assert _KEY[:4] not in str(info.value)
+    # The parser's error holds the whole answer, so it must not hang on either.
+    assert info.value.__cause__ is None
+    assert info.value.__context__ is None
 
 
 def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
@@ -282,6 +442,66 @@ def test_urllib3_logs_never_reveal_the_key(
     assert _KEY not in caplog.text
     assert "key=***" in caplog.text
     assert "Starting new HTTPS connection (1)" in caplog.text
+
+
+class _CannedAdapter(BaseAdapter):
+    """This class answers a real ``requests`` session with one made-up row."""
+
+    @override
+    def send(
+        self, request: requests.PreparedRequest, *_args: object, **_kwargs: object
+    ) -> requests.Response:
+        """This method returns the row, whatever was asked."""
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'[["CTY_CODE","GEN_VAL_MO","time"],["0003","7","2024-01"]]'
+        response.url, response.request = str(request.url), request
+        return response
+
+    @override
+    def close(self) -> None:
+        """This method has nothing to close."""
+
+
+def test_a_snapshot_replays_without_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that replay needs no key and that a made-up one stays out of files and logs."""
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT_DIR", str(tmp_path))
+    query: dict[str, Any] = {"variables": "CTY_CODE,GEN_VAL_MO", "start": "2024-01"}
+    session = requests.Session()
+    session.mount("https://", _CannedAdapter())
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "record")
+    recorded = CensusTrade(_KEY, session=session).get_data("imports/hs", **query)
+    assert recorded["CTY_CODE"].tolist() == ["0003"]
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files
+    assert not [p for p in files if _KEY.encode() in p.read_bytes()]
+
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "replay")
+    for key in (None, "", "another-made-up-key"):
+        frame = CensusTrade(key).get_data("imports/hs", **query)
+        pd.testing.assert_frame_equal(frame, recorded)
+
+    async def replay() -> pd.DataFrame:
+        """This function replays the query with the async client."""
+        async with AsyncCensusTrade() as ct:
+            frame: pd.DataFrame = await ct.get_data("imports/hs", **query)
+        return frame
+
+    pd.testing.assert_frame_equal(asyncio.run(replay()), recorded)
+    with pytest.raises(SnapshotMiss) as info:
+        CensusTrade("another-made-up-key").get_data("exports/hs", **query)
+    assert "another-made-up-key" not in str(info.value)
+    assert _KEY not in caplog.text
+    assert "another-made-up-key" not in caplog.text
+
+    # Recording asks the API, so it still needs one.
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "record")
+    with pytest.raises(ValueError, match="CENSUS_API_KEY"):
+        CensusTrade().get_data("imports/hs", **query)
 
 
 def test_repeat_calls_always_hit_the_api(tmp_path: Path) -> None:
@@ -345,6 +565,78 @@ def test_to_excel_keeps_formula_text_as_text(
     assert (header.value, header.data_type) == ("CTY_NAME", "s")
     assert (value.value, value.data_type) == (payload, "s")
     assert (text.value, text.data_type) == ("=1+1", "s")
+
+
+def test_a_failed_excel_write_keeps_the_earlier_workbook(tmp_path: Path) -> None:
+    """This function checks that a value Excel cannot hold leaves the complete file of the same name as it was."""
+    path = tmp_path / "coffee.xlsx"
+    _table_client([_record("2024-01")]).to_excel(path, "imports/hs", start="2024-01")
+    before = path.read_bytes()
+    broken = _table_client([_record("2024-01", CTY_NAME="VIET\x01NAM")])
+    with pytest.raises(IllegalCharacterError):
+        broken.to_excel(path, "imports/hs", start="2024-01")
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def _icacls(path: Path, *options: str) -> str:
+    """This function runs icacls, the Windows program for access rights, and returns its list."""
+    command = ["icacls", path.name, *options]
+    done = subprocess.run(command, cwd=path.parent, capture_output=True, check=True)  # ruff: ignore[subprocess-without-shell-equals-true] - a fixed Windows program on a file of this test
+    # The list follows the name, indented by its length.
+    return " ".join(done.stdout.decode(errors="replace").split()[1:])
+
+
+def _rights(path: Path) -> str:
+    """This function returns who may do what with a file: icacls' list on Windows, else its mode."""
+    return _icacls(path) if os.name == "nt" else oct(path.stat().st_mode)
+
+
+def test_to_excel_keeps_the_access_rights_of_the_folder(tmp_path: Path) -> None:
+    """This function checks that a workbook, new or replaced, is as open as a file written there directly."""
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    if os.name == "nt":
+        # pytest's folder is private; let every user (S-1-5-32-545) read this one.
+        _icacls(folder, "/grant", "*S-1-5-32-545:(OI)(CI)R")
+    plain, path = folder / "plain.txt", folder / "coffee.xlsx"
+    plain.write_text("x", encoding="utf-8")
+    for _ in range(2):
+        _write_excel(pd.DataFrame({"a": [1]}), path)
+        assert _rights(path) == _rights(plain)
+    assert sorted(folder.iterdir()) == [path, plain]
+
+
+def test_to_excel_stops_where_no_folder_may_be_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a refused temporary folder is an error at once and leaves the file as it was."""
+    path = tmp_path / "coffee.xlsx"
+    path.write_bytes(b"earlier")
+    tried: list[Path] = []
+
+    def refuse(self: Path, *_args: object, **_kwargs: object) -> None:
+        """This function refuses the folder, like one where files may only be changed."""
+        tried.append(self)
+        raise PermissionError(13, "Access is denied", str(self))
+
+    monkeypatch.setattr(Path, "mkdir", refuse)
+    with pytest.raises(PermissionError):
+        _write_excel(pd.DataFrame({"a": [1]}), path)
+    assert len(tried) == 1
+    assert path.read_bytes() == b"earlier"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_to_excel_refuses_more_rows_than_a_sheet_holds(tmp_path: Path) -> None:
+    """This function checks that a frame too long for a sheet is refused, naming the formats that take it."""
+    path = tmp_path / "long.xlsx"
+    path.write_bytes(b"earlier")
+    with pytest.raises(ValueError, match=r"1,048,575 rows.*to_csv or to_parquet"):
+        _write_excel(pd.DataFrame(index=range(1_048_576)), path)
+    assert path.read_bytes() == b"earlier"
+    with pytest.raises(OSError, match="non-existent directory"):
+        _write_excel(pd.DataFrame({"a": [1]}), tmp_path / "none" / "x.xlsx")
 
 
 @pytest.mark.parametrize("name", ["x.xls", "x.csv", "x"])

@@ -15,6 +15,7 @@ from wrapkit.log import (  # Shared logging and key redaction.
     PlainFormatter,  # For the plain log-file formatter
     configure_logging,  # For attaching the CLI's log handlers
 )
+from wrapkit.snapshot import SnapshotMiss  # For a request a snapshot does not hold
 
 from census_trade.client import CensusTrade, _log  # For the client and its logger
 
@@ -384,7 +385,8 @@ def cli() -> None:
         pycensustrade-client variables imports/hs
         pycensustrade-client to-csv coffee.csv --endpoint imports/hs --commodity 090111
 
-    An expected error (missing key, unknown endpoint, API failure) prints a
+    An expected error (missing key, unknown endpoint, API failure, a request
+    that a replayed snapshot does not hold) prints a
     concise ``Error: ...`` message on stderr and exits with code 1 (a
     :class:`SystemExit`).
     """
@@ -396,7 +398,7 @@ def cli() -> None:
         _Cli,
         name="pycensustrade-client",
         logger=_log,
-        expected=(ValueError, RuntimeError, KeyError),
+        expected=(ValueError, RuntimeError, KeyError, SnapshotMiss),
         argv=sys.argv[1:],
         bool_flags=_BOOL_FLAGS,
     )
