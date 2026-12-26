@@ -34,10 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   client did not request. It now requests the flag with every quantity and
   returns a missing value where it is `M`; a true zero stays `0`. The flag is not
   added to the columns, so files made before can still be updated, and a flag you
-  name in `variables` is returned as before. A column of quantities with a missing
-  value is `float64` instead of `int64`, and a CSV then writes `250.0`. If the list of variables leaves no room
-  for the flags within the API's 50, a warning names the quantities that are not
-  checked. All versions so far are affected.
+  name in `variables` is returned as before. Only the two HS endpoints have
+  quantities, and both have a flag for each; the queries of the others are
+  unchanged. A column of quantities with a missing value is `float64` instead of
+  `int64`. A CSV then writes `250.0` for `250` in the whole column, once; only the
+  corrected rows count as revised. If the list of variables leaves no room for the
+  flags within the API's 50, a warning names the quantities that are not checked.
+  Another warning is logged if two rows differ only in a flag that is not
+  returned. All versions so far are affected.
 - `update_csv` in the default shape raised an error on a good file when the API
   had no rows for the period asked for, such as a month not published yet. With
   more than one month in the file the message (since 0.4.0) said to delete it.

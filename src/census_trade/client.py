@@ -80,6 +80,7 @@ from typing import (
     NamedTuple,  # For the request plan
     overload,  # For the get_data return types
 )
+from urllib.parse import quote, quote_plus  # For a key as a URL writes it
 
 import httpx  # For the async client and its errors
 import pandas as pd  # For the result frames and the Excel writer
@@ -111,6 +112,7 @@ from census_trade.parsing import (
     _as_polars,  # For the polars conversion
     _blank_missing_quantities,  # For quantities the API marks as missing
     _quantity_flags,  # For the flags that mark them
+    _rows_split_by_flags,  # For rows that only an unreturned flag tells apart
     _rows_to_frame,  # For turning payloads into frames
     _tidy,  # For converting numbers and parsing dates
 )
@@ -223,8 +225,9 @@ def _redact(text: str, secret: str | None) -> str:
     This function removes a secret from a piece of text.
 
     The Census API takes the key as a URL parameter, so an error answer or a
-    transport error can quote it. Every message that leaves this module goes
-    through here, on top of the masking wrapkit applies.
+    transport error can quote it, also as a URL writes it. Of a key pasted with
+    a line break each line is removed. Every message that leaves this module
+    goes through here, on top of the masking wrapkit applies.
 
     Args:
         text (str): The message to clean.
@@ -233,7 +236,23 @@ def _redact(text: str, secret: str | None) -> str:
     Returns:
         str: The text with every occurrence of the secret replaced by ``***``.
     """
-    return text.replace(secret, "***") if secret else text
+    for part in _key_parts(secret):
+        for spelling in (part, quote(part, safe=""), quote_plus(part)):
+            text = text.replace(spelling, "***")
+    return text
+
+
+def _key_parts(key: str | None) -> list[str]:
+    """
+    This function lists what to mask of a key: the whole, then the pieces white space cuts it into.
+
+    Args:
+        key (str | None): The key, or ``None`` for none.
+
+    Returns:
+        list[str]: The parts, longest first; one for a key without white space.
+    """
+    return sorted({key, *key.split()}, key=len, reverse=True) if key else []
 
 
 def _retry_policy(max_retries: int) -> RetryPolicy:
@@ -429,9 +448,19 @@ class _CensusBase:
             value (str | None): The new key, or ``None`` for none.
         """
         self._api_key = value
-        self._redact.register(value)
+        self._mask_key(value)
 
-    def _resolve_key(self, api_key: str | None) -> str | None:  # ruff: ignore[unused-self] - a wrapkit hook
+    def _mask_key(self, key: str | None) -> None:
+        """
+        This method registers a key, and each line of one with a line break, with the redaction filter.
+
+        Args:
+            key (str | None): The key, or ``None`` for none.
+        """
+        for part in _key_parts(key):
+            self._redact.register(part)
+
+    def _resolve_key(self, api_key: str | None) -> str | None:
         """
         This method returns the key to use: the one given, else ``CENSUS_API_KEY``.
 
@@ -444,7 +473,9 @@ class _CensusBase:
         Returns:
             str | None: The key, or ``None`` (or ``""``) for none.
         """
-        return api_key or os.environ.get(_ENV_KEY)
+        key = api_key or os.environ.get(_ENV_KEY)
+        self._mask_key(key)
+        return key
 
     def _repr_fields(self) -> dict[str, object]:
         """
@@ -460,23 +491,30 @@ class _CensusBase:
         This method raises :class:`RuntimeError` for an error answer, with the key removed.
 
         Errors come back as plain text with a 4xx status. HTTP 204 and an
-        empty body pass whatever the status: they mean "no rows".
+        empty body pass whatever the status: they mean "no rows". With a
+        status of 300 or more a warning says so, as it can be an outage.
 
         Args:
             resp (requests.Response | httpx.Response): The answer.
-            label (str): The request's path (unused: the message names the
-                status).
+            label (str): The request's path.
 
         Raises:
             RuntimeError: On an error status with a body.
         """
-        del label
-        if _no_rows(resp):
-            return
         status = resp.status_code
+        if _no_rows(resp):
+            if status >= 300:  # ruff: ignore[magic-value-comparison] - neither an answer nor "no rows" (204)
+                _log.warning(
+                    "%s: HTTP %d without a body is read as no rows; it can also be "
+                    "an outage or a refused key, so check a period that has some",
+                    label,
+                    status,
+                )
+            return
         if status >= 400:  # ruff: ignore[magic-value-comparison] - HTTP error range
-            body = resp.text.strip()[:300]
-            msg = _redact(f"Census API error (HTTP {status}): {body}", self._api_key)
+            # Masked before it is cut, as a part of the key would not be found.
+            body = _redact(resp.text.strip(), self._api_key)[:300]
+            msg = f"Census API error (HTTP {status}): {body}"
             raise RuntimeError(msg)
 
     def _decode_json(
@@ -508,11 +546,8 @@ class _CensusBase:
             pass
         else:
             return payload
-        body = resp.text.strip()[:300]
-        msg = _redact(
-            f"Census API returned a non-JSON response (often an invalid API key): {body}",
-            self._api_key,
-        )
+        body = _redact(resp.text.strip(), self._api_key)[:300]
+        msg = f"Census API returned a non-JSON response (often an invalid API key): {body}"
         raise RuntimeError(msg)
 
     def _failure(self, exc: Exception) -> RuntimeError:
@@ -774,6 +809,16 @@ class _CensusBase:
             frame = pd.DataFrame(columns=list(columns))
         else:
             stacked = pd.concat(frames, ignore_index=True)
+            split = _rows_split_by_flags(stacked, plan.flags)
+            if split:
+                _log.warning(
+                    "%s: %d rows have the codes and month of another row and differ "
+                    "from it in the missing-value flag, which is not returned. They "
+                    "may be parts of one row: name the code that tells them apart, "
+                    "or the flag, in variables before you add them up",
+                    plan.name,
+                    split,
+                )
             frame = _tidy(_blank_missing_quantities(stacked, plan.flags))
             if countries_only:
                 frame = drop_aggregates(frame)
@@ -1156,6 +1201,9 @@ class CensusTrade(_CensusBase, BaseClient):
         flags are not part of the key. Each fetched row must have its own key, or a
         :class:`ValueError` is raised (a custom ``variables`` list without the
         commodity code, on a query that does not name one, can break this).
+        Tidy rows held with a level and asked without one, or the reverse,
+        raise :class:`ValueError` too. In the default shape every fetched row
+        counts as new when the held ones lack one of the key columns.
 
         Args:
             existing (pd.DataFrame | str | Path): The rows held, or a CSV of

@@ -61,6 +61,24 @@ def test_redact() -> None:
     assert _redact("plain", None) == "plain"
 
 
+@pytest.mark.parametrize(
+    "key", ["first-line-1234\nsecond+line/5678", "first-line-1234\r\n"]
+)
+def test_redact_a_key_pasted_with_a_line_break(
+    key: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that each line of such a key is masked, also as a URL writes it."""
+    quoted = "Key first-line-1234 or second+line/5678 (key=second%2Bline%2F5678) is not valid"
+    ct = CensusTrade(key, session=_FakeSession({}))  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG, logger="census_trade"):
+        logging.getLogger("census_trade").debug("answer: %s", quoted)
+    assert ct.api_key == key
+    for text in (_redact(quoted, key), caplog.text):
+        for line in key.split():
+            assert line not in text
+            assert quote(line, safe="") not in text
+
+
 # --------------------------------------------------------------------------- #
 # Client
 # --------------------------------------------------------------------------- #
@@ -203,6 +221,32 @@ def test_a_requested_flag_stays_beside_the_missing_quantity(how: str) -> None:
     assert frame["GEN_QY1_MO_FLAG"].tolist() == ["M"]
 
 
+def test_rows_that_only_the_dropped_flag_tells_apart_are_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a row the API splits by the flag is not returned twice without a warning."""
+    parts = [
+        _record("2024-01", GEN_VAL_MO="600"),
+        _record("2024-01", GEN_VAL_MO="400", GEN_QY1_MO="0", GEN_QY1_MO_FLAG="M"),
+    ]
+    whole = [
+        _record("2024-01"),
+        _record("2024-02", GEN_QY1_MO="0", GEN_QY1_MO_FLAG="M"),
+    ]
+    query: dict[str, Any] = {"start": "2024-01", "end": "2024-02"}
+    assert len(_table_client(parts).get_data("imports/hs", **query)) == 2
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "imports/hs: 1 rows" in warnings[0]
+    caplog.clear()
+    # No warning for rows of their own, nor when the caller sees the flag.
+    named = "CTY_CODE,GEN_QY1_MO,GEN_QY1_MO_FLAG"
+    assert len(_table_client(whole).get_data("imports/hs", **query)) == 2
+    seen = _table_client(parts).get_data("imports/hs", variables=named, **query)
+    assert seen["GEN_QY1_MO_FLAG"].tolist() == ["", "M"]
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
 def test_every_quantity_is_requested_with_its_flag() -> None:
     """This function checks which flags are requested: one for each quantity, none for other measures."""
     ct, session = _client({})
@@ -313,11 +357,15 @@ def test_key_assigned_later_is_masked(caplog: pytest.LogCaptureFixture) -> None:
     assert "key is ***" in caplog.text
 
 
-def test_error_status_without_a_body_means_no_rows() -> None:
-    """This function checks that an empty answer is "no rows" whatever its status, as before."""
-    ct, _ = _client({("imports/hs", "*"): _FakeResponse(404, "")})
+@pytest.mark.parametrize(("status", "warned"), [(404, True), (302, True), (204, False)])
+def test_error_status_without_a_body_means_no_rows(
+    status: int, caplog: pytest.LogCaptureFixture, *, warned: bool
+) -> None:
+    """This function checks that an empty answer is "no rows" whatever its status, with a warning if it is not 2xx."""
+    ct, _ = _client({("imports/hs", "*"): _FakeResponse(status, "")})
     frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2024-01")
     assert frame.empty
+    assert (f"imports/hs: HTTP {status} without a body" in caplog.text) == warned
 
 
 def test_own_session_is_closed() -> None:
@@ -334,6 +382,9 @@ def test_own_session_is_closed() -> None:
     [
         (_FakeResponse(400, f"error: unknown variable 'XYZ' key={_KEY}"), "HTTP 400"),
         (_FakeResponse(200, f"<html>Invalid Key {_KEY}</html>"), "non-JSON"),
+        # The message is cut at 300 characters, here in the middle of the key.
+        (_FakeResponse(400, "x" * 295 + _KEY), "HTTP 400"),
+        (_FakeResponse(200, "x" * 295 + _KEY), "non-JSON"),
     ],
 )
 def test_errors_never_reveal_the_key(
@@ -343,7 +394,7 @@ def test_errors_never_reveal_the_key(
     ct, _ = _client({("imports/hs", "*"): response})
     with pytest.raises(RuntimeError, match=match) as info:
         ct.get_data("imports/hs", start="2024-01")
-    assert _KEY not in str(info.value)
+    assert _KEY[:4] not in str(info.value)
     # The parser's error holds the whole answer, so it must not hang on either.
     assert info.value.__cause__ is None
     assert info.value.__context__ is None

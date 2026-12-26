@@ -57,7 +57,8 @@ that sets its own User-Agent keeps it, as before; each `__init__` sets
 keep the API's behaviour: `_resolve_key` (an empty `api_key` also falls back
 to `CENSUS_API_KEY`), `_repr_fields` (`api_key=set|missing`), `_check` and
 `_decode_json` (HTTP 204 or an empty body is "no rows"; errors and non-JSON
-answers raise `RuntimeError` with the key removed). `_request` turns a
+answers raise `RuntimeError` with the key removed; an error status without a
+body is "no rows" too, with a warning). `_request` turns a
 transport error into `RuntimeError` ("Request to the Census API failed").
 `tests/conftest.py` lifts the limit (the classes' `rate_limit`) for tests that
 do not request the `provider_limit` fixture. The wrapper keeps `_redact`, the

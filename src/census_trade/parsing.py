@@ -90,6 +90,34 @@ def _blank_missing_quantities(
     return out.drop(columns=[c for c in added if c in out.columns])
 
 
+def _rows_split_by_flags(frame: pd.DataFrame, added: Sequence[str]) -> int:
+    """
+    This function counts the rows that only a flag to be dropped tells from another row.
+
+    The guide to the API lists the variables that break its records down, and
+    the flags are not among them, so there should be none. If the API did
+    split a row by its flag, the parts would look like the same row twice.
+
+    Args:
+        frame (pd.DataFrame): The raw string frame, with the flag columns.
+        added (Sequence[str]): The flags that will be dropped.
+
+    Returns:
+        int: How many rows more there are than codes and months, counting rows
+        that agree in the flags as well once.
+    """
+    flags = [c for c in added if c in frame.columns]
+    codes = [
+        str(c)
+        for c in frame.columns
+        if not str(c).endswith((*_NUMERIC_SUFFIXES, "_FLAG"))
+    ]
+    if not flags or not codes:
+        return 0
+    text = frame[[*codes, *flags]].fillna("")
+    return int((~text.duplicated()).sum() - (~text.duplicated(codes)).sum())
+
+
 def _tidy(frame: pd.DataFrame) -> pd.DataFrame:
     """
     This function converts numeric columns and adds a parsed ``date`` column.
