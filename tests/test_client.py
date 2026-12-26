@@ -133,7 +133,7 @@ def test_no_rows_gives_an_empty_frame(tmp_path: Path) -> None:
     ct, _ = _client({})
     frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2020-01")
     assert frame.empty
-    assert list(frame.columns) == ["date", "GEN_VAL_MO"]
+    assert list(frame.columns) == ["date", "GEN_VAL_MO", "time"]
 
 
 def test_missing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,6 +13,7 @@ from pathlib import Path  # For the CSV paths
 from typing import TYPE_CHECKING  # For imports needed only by the type checker
 
 import pandas as pd  # For reading, comparing and merging frames
+from wrapkit.incremental import SchemaChangeError  # For a file with other columns
 
 from census_trade.tidy import (
     _is_label,  # For spotting label columns
@@ -207,9 +208,12 @@ def _check_unique_keys(fresh: pd.DataFrame) -> None:
         raise ValueError(msg)
 
 
-def _check_stored_keys(path: Path, fresh: pd.DataFrame) -> None:
+def _check_stored(path: Path, fresh: pd.DataFrame) -> None:
     """
-    This function refuses a stored CSV that holds several rows for one key.
+    This function refuses a stored CSV that the fetched rows cannot update.
+
+    A file with other columns comes from another query. The key of its rows is
+    then not the fetched rows' key, so the columns are compared first.
 
     Earlier versions keyed rows on ``LAST_UPDATE`` and the flags too, and so
     stored a revised row next to the one it replaced. The update would keep
@@ -217,17 +221,35 @@ def _check_stored_keys(path: Path, fresh: pd.DataFrame) -> None:
     current one.
 
     Args:
-        path (Path): The CSV; a missing or empty file passes, and so does one
-            without the key columns (``update_frame`` refuses it).
+        path (Path): The CSV; one that is missing, empty or without rows
+            passes, and so does one with other columns when nothing was
+            fetched.
         fresh (pd.DataFrame): The rows just fetched, for the shape.
 
     Raises:
+        SchemaChangeError: If the file has other columns than ``fresh``.
         ValueError: If two stored rows share a key.
     """
-    stored = _read_existing(path, fresh)
-    keys = _row_key_columns(fresh)
-    if not set(keys) <= set(stored.columns):
+    if not _holds_rows(path):
         return
+    stored = _read_existing(path, fresh)
+    more = [str(c) for c in stored.columns if c not in fresh.columns]
+    fewer = [str(c) for c in fresh.columns if c not in stored.columns]
+    if more or fewer:
+        if fresh.empty:
+            return
+        differences = " and ".join(
+            f"{verb} {', '.join(columns)}"
+            for verb, columns in (("also holds", more), ("lacks", fewer))
+            if columns
+        )
+        msg = (
+            f"{path} was made with another query: compared with the rows just "
+            f"fetched it {differences}. Pass the variables, level and predicates "
+            "it was made with, or write to another file."
+        )
+        raise SchemaChangeError(msg)
+    keys = _row_key_columns(fresh)
     repeated = int(_row_keys(stored, keys).duplicated().sum())
     if repeated:
         msg = (
@@ -272,12 +294,29 @@ def _select_new(
     return fresh.loc[selected].reset_index(drop=True)
 
 
+def _holds_rows(path: Path) -> bool:
+    """
+    This function tells whether a stored CSV holds any row.
+
+    Args:
+        path (Path): The CSV.
+
+    Returns:
+        bool: ``False`` for a missing file, an empty one and one that holds a
+        header only (what a query without rows leaves).
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    return not pd.read_csv(path, nrows=1, dtype=str).empty
+
+
 def _check_shape(path: Path, fresh: pd.DataFrame) -> None:
     """
     This function refuses a stored CSV in the other shape than the fresh rows.
 
     Args:
-        path (Path): The CSV; a missing or empty file passes.
+        path (Path): The CSV; one that is missing, empty or without rows
+            passes.
         fresh (pd.DataFrame): The rows just fetched, for the shape.
 
     Raises:
@@ -285,7 +324,7 @@ def _check_shape(path: Path, fresh: pd.DataFrame) -> None:
             file updated without ``tidy=True``, or the reverse): merging the
             two would collapse the stored rows and rewrite the file.
     """
-    if not path.exists() or path.stat().st_size == 0:
+    if not _holds_rows(path):
         return
     stored_tidy = _is_tidy(pd.read_csv(path, nrows=0))
     if stored_tidy != _is_tidy(fresh):
@@ -342,10 +381,10 @@ def _read_existing(path: Path, fresh: pd.DataFrame) -> pd.DataFrame:
 
     Returns:
         pd.DataFrame: The rows held; empty (with ``fresh``'s columns) if the
-        file is missing or empty. A file in the other shape than ``fresh``
-        raises ``ValueError`` (see :func:`_check_shape`).
+        file is missing, empty or without rows. A file in the other shape than
+        ``fresh`` raises ``ValueError`` (see :func:`_check_shape`).
     """
-    if not path.exists() or path.stat().st_size == 0:
+    if not _holds_rows(path):
         return fresh.iloc[0:0]
     _check_shape(path, fresh)
     # Only a blank cell is missing, so codes such as "NA" or "NULL" stay text.

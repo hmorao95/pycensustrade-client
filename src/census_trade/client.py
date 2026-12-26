@@ -93,10 +93,11 @@ from wrapkit.log import package_logger  # For the package logger
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from census_trade.incremental import (
     _check_shape,  # For refusing a stored CSV in the other shape
-    _check_stored_keys,  # For refusing a file with repeated rows
+    _check_stored,  # For refusing a file these rows cannot update
     _check_unique_keys,  # For refusing rows that share a key
     _coerce_existing,  # For reading what is already held
     _compared_columns,  # For the columns whose change is a revision
+    _holds_rows,  # For telling a stored extract from a bare header
     _number_columns,  # For the columns read back as numbers
     _row_key_columns,  # For the row key
     _select_new,  # For picking new and revised rows
@@ -680,7 +681,11 @@ class _CensusBase:
             frames.append(chunk)
         frames = [f for f in frames if not f.empty]
         if not frames:
-            frame = pd.DataFrame(columns=["date", *plan.wanted])
+            # The API returns every predicate (``time`` included) as a column
+            # too, so a frame without rows gets the columns of one with rows.
+            predicates = [k for k, _ in plan.requests[0] if k not in {"get", "key"}]
+            columns = dict.fromkeys(["date", *plan.wanted, *predicates])
+            frame = pd.DataFrame(columns=list(columns))
         else:
             frame = _tidy(pd.concat(frames, ignore_index=True))
             if countries_only:
@@ -1091,18 +1096,21 @@ class CensusTrade(_CensusBase, BaseClient):
         """
         This method creates or updates a CSV with new and revised rows.
 
-        The first run (no file yet) writes the whole extract. Later runs fetch
+        The first run (no file yet, or one that holds a header only) writes
+        the whole extract. Later runs fetch
         the query again and upsert on the row key (see
         :meth:`new_observations`): revised values overwrite the stored ones,
         new rows are added and rows the fresh pull does not cover are kept. If
-        nothing changed the file is left untouched. Works in the default and
+        nothing changed, or the API has no rows for the period asked for, the
+        file is left untouched. Works in the default and
         the ``tidy=True`` shape (use the same one on every run: a CSV in the
         other shape raises :class:`ValueError`). A query whose rows do not
         each have their own key (see :meth:`new_observations`) raises too, as
         does a stored file with several rows for one key (earlier versions
         wrote these for queries with ``LAST_UPDATE`` or a ``*_FLAG``
         variable; delete it and run again over the whole period), and
-        a stored file with other columns (another ``variables`` list) raises
+        a stored file with other columns than the rows fetched (another
+        ``variables`` list) raises
         ``wrapkit.incremental.SchemaChangeError``. The file is written through
         wrapkit's ``update_frame``, so the same extract has the same bytes on
         every run.
@@ -1123,7 +1131,14 @@ class CensusTrade(_CensusBase, BaseClient):
         _check_unique_keys(fresh)
         target.parent.mkdir(parents=True, exist_ok=True)
         _check_shape(target, fresh)
-        _check_stored_keys(target, fresh)
+        _check_stored(target, fresh)
+        if not _holds_rows(target):
+            # A run that found no rows left a header, or nothing: this is
+            # still the first run, and that header must not fix the columns.
+            target.unlink(missing_ok=True)
+        elif fresh.empty:
+            _log.info("%s is already up to date", target)
+            return fresh
         result = update_frame(
             target,
             fresh,

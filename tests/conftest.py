@@ -181,6 +181,70 @@ def _client(
     return ct, session
 
 
+class _TableSession(_FakeSession):
+    """
+    This class answers data queries from a table of made-up records, like the API.
+
+    An answer has the requested variables, then every predicate, for the
+    records in the ``time`` range that match the other predicates; without any
+    record it is HTTP 204 with an empty body.
+    """
+
+    def __init__(self, records: list[dict[str, str]]) -> None:
+        """This method keeps the records; the caller may add to the list later."""
+        super().__init__({})
+        self.records = records
+
+    def get(
+        self,
+        url: str,
+        params: list[tuple[str, str]],
+        timeout: float,
+        headers: dict[str, str] | None = None,
+    ) -> _FakeResponse:
+        """This method returns the matching records for the requested variables."""
+        del timeout, headers  # The signature mirrors requests.Session.get.
+        self.calls.append((url.removeprefix(_BASE_URL), params))
+        query = {name: value for name, value in params if name != "key"}
+        wanted, span = query.pop("get").split(","), query.pop("time")
+        first, last = span.removeprefix("from ").split(" to ")
+        header = [*wanted, *query, "time"]
+        rows = [
+            [r.get(c, "" if c.endswith("_FLAG") else "0") for c in header]
+            for r in self.records
+            if first <= r["time"] <= last
+            and all(r.get(name) == value for name, value in query.items())
+        ]
+        return _FakeResponse(200, [header, *rows]) if rows else _FakeResponse(204, "")
+
+
+def _record(month: str, country: str = "5520", **values: str) -> dict[str, str]:
+    """This function returns one made-up record of green coffee, for either HS endpoint."""
+    return {
+        "time": month,
+        "CTY_CODE": country,
+        "CTY_NAME": f"COUNTRY {country}",
+        "I_COMMODITY": "090111",
+        "E_COMMODITY": "090111",
+        "COMM_LVL": "HS6",
+        "GEN_VAL_MO": "1000",
+        "ALL_VAL_MO": "1000",
+        "GEN_QY1_MO": "250",
+        "QTY_1_MO": "250",
+        "UNIT_QY1": "KG",
+        **values,
+    }
+
+
+def _table_client(records: list[dict[str, str]]) -> CensusTrade:
+    """This function builds a client that answers from ``records`` (see :class:`_TableSession`)."""
+    return CensusTrade(
+        api_key=_KEY,
+        requests_per_second=None,
+        session=_TableSession(records),  # type: ignore[arg-type]
+    )
+
+
 _DATA_ROUTES = {
     ("imports/hs", "from 2023-12 to 2023-12"): _FakeResponse(200, _ROWS_2023),
     ("imports/hs", "from 2024-01 to 2024-01"): _FakeResponse(200, _ROWS_2024),
