@@ -397,8 +397,8 @@ class _CannedAdapter(BaseAdapter):
     """This class answers a real ``requests`` session with one made-up row."""
 
     @override
-    def send(  # type: ignore[override]
-        self, request: requests.PreparedRequest, **_kwargs: object
+    def send(
+        self, request: requests.PreparedRequest, *_args: object, **_kwargs: object
     ) -> requests.Response:
         """This method returns the row, whatever was asked."""
         response = requests.Response()
