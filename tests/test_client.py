@@ -10,12 +10,15 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the async client
 import logging  # For capturing log lines at DEBUG and INFO
+import os  # For telling how to read access rights
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - For icacls, a Windows program
 import time  # For patching out throttle sleeps
+from pathlib import Path  # For the output paths and a refused folder
 from typing import (
-    TYPE_CHECKING,  # For imports needed only by the type checker
     Any,  # For the keyword arguments of a query
     override,  # For the canned adapter's methods
 )
+from urllib.parse import quote  # For a key as a URL writes it
 
 import pandas as pd  # For timestamps, dtype checks and frame comparison
 import pytest  # For monkeypatching, log capture and raises
@@ -43,9 +46,6 @@ from tests.conftest import (
     _record,  # For made-up records
     _table_client,  # For a client that answers from records, like the API
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path  # For the temporary file paths
 
 
 def test_get_data_year_alone_is_the_whole_year(tmp_path: Path) -> None:
@@ -525,6 +525,55 @@ def test_a_failed_excel_write_keeps_the_earlier_workbook(tmp_path: Path) -> None
     with pytest.raises(IllegalCharacterError):
         broken.to_excel(path, "imports/hs", start="2024-01")
     assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def _icacls(path: Path, *options: str) -> str:
+    """This function runs icacls, the Windows program for access rights, and returns its list."""
+    command = ["icacls", path.name, *options]
+    done = subprocess.run(command, cwd=path.parent, capture_output=True, check=True)  # ruff: ignore[subprocess-without-shell-equals-true] - a fixed Windows program on a file of this test
+    # The list follows the name, indented by its length.
+    return " ".join(done.stdout.decode(errors="replace").split()[1:])
+
+
+def _rights(path: Path) -> str:
+    """This function returns who may do what with a file: icacls' list on Windows, else its mode."""
+    return _icacls(path) if os.name == "nt" else oct(path.stat().st_mode)
+
+
+def test_to_excel_keeps_the_access_rights_of_the_folder(tmp_path: Path) -> None:
+    """This function checks that a workbook, new or replaced, is as open as a file written there directly."""
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    if os.name == "nt":
+        # pytest's folder is private; let every user (S-1-5-32-545) read this one.
+        _icacls(folder, "/grant", "*S-1-5-32-545:(OI)(CI)R")
+    plain, path = folder / "plain.txt", folder / "coffee.xlsx"
+    plain.write_text("x", encoding="utf-8")
+    for _ in range(2):
+        _write_excel(pd.DataFrame({"a": [1]}), path)
+        assert _rights(path) == _rights(plain)
+    assert sorted(folder.iterdir()) == [path, plain]
+
+
+def test_to_excel_stops_where_no_folder_may_be_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This function checks that a refused temporary folder is an error at once and leaves the file as it was."""
+    path = tmp_path / "coffee.xlsx"
+    path.write_bytes(b"earlier")
+    tried: list[Path] = []
+
+    def refuse(self: Path, *_args: object, **_kwargs: object) -> None:
+        """This function refuses the folder, like one where files may only be changed."""
+        tried.append(self)
+        raise PermissionError(13, "Access is denied", str(self))
+
+    monkeypatch.setattr(Path, "mkdir", refuse)
+    with pytest.raises(PermissionError):
+        _write_excel(pd.DataFrame({"a": [1]}), path)
+    assert len(tried) == 1
+    assert path.read_bytes() == b"earlier"
     assert list(tmp_path.iterdir()) == [path]
 
 

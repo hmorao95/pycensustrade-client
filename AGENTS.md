@@ -64,7 +64,9 @@ do not request the `provider_limit` fixture. The wrapper keeps `_redact`, the
 tidy reshaping (its `variable` column and sort order), the `new_observations`
 helpers (their own key, NaN and CSV-reading rules; `update_csv` runs on
 `wrapkit.incremental.update_frame` with the same key, compared columns and
-sort order), `to_excel` (default sheet name), the missing quantities (`_plan`
+sort order), `to_excel` (default sheet name; written in a folder made beside the
+file and moved into place, never with `tempfile`, whose folders are private on
+Windows), the missing quantities (`_plan`
 requests `<quantity>_FLAG` with each quantity, `_assemble` blanks those marked
 `M` and drops the flags the caller did not name)
 and the code parser `_code_text` (it keeps codes as raw text).

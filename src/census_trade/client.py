@@ -68,8 +68,9 @@ Command line:
 from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the yearly requests concurrently
-import os  # For the CENSUS_API_KEY fallback
-import tempfile  # For writing a workbook beside its destination
+import os  # For the CENSUS_API_KEY fallback and the operating system
+import secrets  # For the name of a workbook's temporary folder
+import shutil  # For removing that folder
 from pathlib import Path  # For the output file paths
 from typing import (
     TYPE_CHECKING,  # For imports needed only by the type checker
@@ -297,7 +298,8 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
 
     The workbook is written in a temporary folder beside ``path`` and moved
     over it when complete, so a write that fails leaves an earlier file as it
-    was.
+    was. On Windows the folder takes the access rights of the one it is in, and
+    so does the workbook; :mod:`tempfile` would make it private to this user.
 
     Args:
         frame (pd.DataFrame): The data.
@@ -307,7 +309,8 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
         ValueError: If the file name does not end in ``.xlsx`` or ``.xlsm``,
             the message pandas gives when it has no Excel engine for a suffix,
             or if ``frame`` has more rows than a sheet holds.
-        OSError: If the folder of ``path`` does not exist.
+        OSError: If the folder of ``path`` does not exist or no folder may be
+            created in it.
     """
     # pandas picks an engine from the suffix and refuses others (".xls",
     # ".csv"); a fixed engine would write those as xlsx, so refuse them here.
@@ -324,8 +327,10 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     if not path.parent.is_dir():
         msg = f"Cannot save file into a non-existent directory: '{path.parent}'"
         raise OSError(msg)
-    with tempfile.TemporaryDirectory(prefix=".census_trade-", dir=path.parent) as tmp:
-        whole = Path(tmp) / path.name
+    folder = path.with_name(f".census_trade-{secrets.token_hex(8)}")
+    folder.mkdir(mode=0o777 if os.name == "nt" else 0o700)
+    try:
+        whole = folder / path.name
         with pd.ExcelWriter(whole, engine="openpyxl") as writer:
             frame.to_excel(writer, index=False, sheet_name="Sheet1")
             for row in writer.sheets["Sheet1"].iter_rows():
@@ -333,6 +338,8 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
                     if cell.data_type == "f":
                         cell.data_type = "s"
         whole.replace(path)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 class _Plan(NamedTuple):
