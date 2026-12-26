@@ -96,9 +96,17 @@ It returns the new and revised rows.
 {py:meth}`~census_trade.CensusTrade.new_observations` returns the same delta
 without a file. The update is wrapkit's
 `update_frame`, so the same extract has the same bytes on every run, sorted
-like `get_data`'s rows. Use the same `tidy` setting and variables on every run:
+like `get_data`'s rows. A period without rows (a month not published yet, say)
+changes nothing. Use the same `tidy` setting, variables and `level` on every run:
 a file in the other shape raises `ValueError`, and one with other columns
 `wrapkit.incremental.SchemaChangeError`, instead of mixing rows.
+
+The API returns the level only when you ask for it, and in the tidy shape
+`commodity_level` is blank without it. Rows held with a level and fetched without
+one (or the reverse) would count as new and be stored twice, so `update_csv` and
+`new_observations` raise `ValueError` and say which `level` to pass. A tidy file
+that earlier versions doubled this way is refused too: delete it and run
+`update_csv` again over the whole period.
 
 `LAST_UPDATE` and the `*_FLAG` variables, when you request them, are not part of
 the row key. A changed flag counts as a revision; a changed `LAST_UPDATE` alone
@@ -256,6 +264,14 @@ positionally.
 | `CNT_VAL_MO`, `CNT_CHA_MO`, `CNT_WGT_MO` | Containerized-vessel shipments: value, charges, weight (kg) |
 | `AIR_VAL_MO`, `AIR_CHA_MO`, `AIR_WGT_MO` | Air shipments: value, charges, weight (kg) |
 | `CTY_CODE`, `CTY_NAME` | Partner country (four-digit Census code) |
+
+A quantity can be missing where the value is known. The API then sends `0` and
+marks it only in a second variable, `<quantity>_FLAG` (`GEN_QY1_MO_FLAG`,
+`QTY_1_MO_FLAG`), which is `M` for a missing value and blank for a true zero. The
+wrapper requests that flag with every quantity, returns a missing value (`NaN`, a
+blank cell in a CSV) where it is `M`, and leaves the flag out of the result. Name
+the flag in `variables` to get it as a column as well; in the tidy shape it then
+stands on the rows of every measure, and speaks of its own quantity only.
 
 Export endpoints report `ALL_VAL_MO` (value at the U.S. port) and the vessel,
 container and air values and weights, without charges. Run `variables` for the

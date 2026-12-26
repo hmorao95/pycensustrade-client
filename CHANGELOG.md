@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Files to correct or fetch again
+
+- **Quantities.** Any file made by an earlier version with `GEN_QY1_MO`,
+  `QTY_1_MO` or another quantity (the default variables of `imports/hs` and
+  `exports/hs` include one) can hold a `0` where the Census Bureau has no
+  quantity. The rows to suspect are those with quantity 0 and a positive value.
+  `new_observations(file, ...)` with the query of the file over its whole period
+  returns the rows to correct, their quantity missing (with any other revision),
+  and `update_csv` over the whole period corrects a CSV in place. An update over
+  the latest months only leaves the earlier zeros. Fetch Excel, Parquet and JSON
+  files again. Averages, counts and unit values change; a sum changes only where
+  missing values are not skipped (pandas skips them, `sum()` in R does not).
+- **Tidy files updated once with and once without `level`** hold every
+  observation of the months fetched both ways twice: `commodity_level` is filled
+  in some rows and blank in others of the same commodity, country and variable.
+  `update_csv` now recognises them. Delete the file and run `update_csv` again
+  over the whole period.
+- **Snapshots** recorded with 0.4.0 for a query with a quantity: the request now
+  names the flag too, so replaying them raises `SnapshotMiss`. Record them again.
+
+### Fixed
+
+- A quantity that the API marks as missing came back as `0`, in both shapes. The
+  API sends `0` for it and says so only in `<quantity>_FLAG` (`M`), which the
+  client did not request. It now requests the flag with every quantity and
+  returns a missing value where it is `M`; a true zero stays `0`. The flag is not
+  added to the columns, so files made before can still be updated, and a flag you
+  name in `variables` is returned as before. A column of quantities with a missing
+  value is `float64` instead of `int64`, and a CSV then writes `250.0`. If the list of variables leaves no room
+  for the flags within the API's 50, a warning names the quantities that are not
+  checked. All versions so far are affected.
+- `update_csv` in the default shape raised an error on a good file when the API
+  had no rows for the period asked for, such as a month not published yet. With
+  more than one month in the file the message (since 0.4.0) said to delete it.
+  Such a run now changes nothing and returns no rows. If you deleted a file for
+  this message, run `update_csv` over its whole period.
+- `update_csv` whose first run found no rows left a header without `time` (and
+  without `COMM_LVL` and other filters), and every later run that found rows
+  failed with `SchemaChangeError` (since 0.4.0). A file with a header only now
+  counts as not there yet, so the next run with rows fills it; the headers left
+  by 0.4.0 need not be deleted.
+- `get_data` without rows returns the same columns as with rows: the filters and
+  `time` were left out in the default shape.
+- With `tidy=True`, `update_csv` run once with and once without `level` stored
+  every observation twice (since 0.2.0), and `new_observations` called every row
+  new. Both now raise `ValueError` before anything is written.
+- `update_csv` on a file with another code column (made with `DISTRICT` and
+  updated without it, say) could say that the file held repeated rows and should
+  be deleted. It now raises `SchemaChangeError`, which names the columns that
+  differ, and no longer suggests an option that `update_csv` does not take.
+- Replaying a wrapkit snapshot no longer needs an API key, in Python, with the
+  async client and on the command line.
+- The `RuntimeError` for an answer that is not JSON no longer keeps the parser's
+  error as its context. That error holds the whole answer, which can quote the
+  API key; no message or log showed it.
+- `to_excel` writes the workbook beside the destination and moves it into place,
+  so a write that fails leaves an earlier file as it was. It used to lose it. A
+  frame with more rows than an Excel sheet holds raises `ValueError`, which names
+  `to_csv` and `to_parquet`.
+
+### Changed
+
+- `uv.lock` moves wrapkit from 0.11.0 to 0.11.8. The required range is unchanged.
+
 ## [0.4.0] - 2026-12-24
 
 ### Changed
