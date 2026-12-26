@@ -8,16 +8,23 @@ every code path below :meth:`CensusTrade._request` runs for real.
 
 from __future__ import annotations  # For postponed evaluation of annotations
 
+import asyncio  # For running the async client
 import logging  # For capturing log lines at DEBUG and INFO
 import time  # For patching out throttle sleeps
-from typing import TYPE_CHECKING  # For imports needed only by the type checker
+from typing import (
+    TYPE_CHECKING,  # For imports needed only by the type checker
+    Any,  # For the keyword arguments of a query
+    override,  # For the canned adapter's methods
+)
 
 import pandas as pd  # For timestamps, dtype checks and frame comparison
 import pytest  # For monkeypatching, log capture and raises
 import requests  # For a real session and connection errors
 from openpyxl import load_workbook  # For reading back the Excel workbook
+from requests.adapters import BaseAdapter  # For answering a real session
+from wrapkit.snapshot import SnapshotMiss  # For a request that was not recorded
 
-from census_trade import CensusTrade  # For the client under test
+from census_trade import AsyncCensusTrade, CensusTrade  # For the clients under test
 from census_trade.client import _USER_AGENT, _redact  # For the User-Agent and redaction
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from tests.conftest import (
@@ -330,6 +337,9 @@ def test_errors_never_reveal_the_key(
     with pytest.raises(RuntimeError, match=match) as info:
         ct.get_data("imports/hs", start="2024-01")
     assert _KEY not in str(info.value)
+    # The parser's error holds the whole answer, so it must not hang on either.
+    assert info.value.__cause__ is None
+    assert info.value.__context__ is None
 
 
 def test_network_failure_never_reveals_the_key(tmp_path: Path) -> None:
@@ -374,6 +384,66 @@ def test_urllib3_logs_never_reveal_the_key(
     assert _KEY not in caplog.text
     assert "key=***" in caplog.text
     assert "Starting new HTTPS connection (1)" in caplog.text
+
+
+class _CannedAdapter(BaseAdapter):
+    """This class answers a real ``requests`` session with one made-up row."""
+
+    @override
+    def send(  # type: ignore[override]
+        self, request: requests.PreparedRequest, **_kwargs: object
+    ) -> requests.Response:
+        """This method returns the row, whatever was asked."""
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'[["CTY_CODE","GEN_VAL_MO","time"],["0003","7","2024-01"]]'
+        response.url, response.request = str(request.url), request
+        return response
+
+    @override
+    def close(self) -> None:
+        """This method has nothing to close."""
+
+
+def test_a_snapshot_replays_without_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """This function checks that replay needs no key and that a made-up one stays out of files and logs."""
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT_DIR", str(tmp_path))
+    query: dict[str, Any] = {"variables": "CTY_CODE,GEN_VAL_MO", "start": "2024-01"}
+    session = requests.Session()
+    session.mount("https://", _CannedAdapter())
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "record")
+    recorded = CensusTrade(_KEY, session=session).get_data("imports/hs", **query)
+    assert recorded["CTY_CODE"].tolist() == ["0003"]
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files
+    assert not [p for p in files if _KEY.encode() in p.read_bytes()]
+
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "replay")
+    for key in (None, "", "another-made-up-key"):
+        frame = CensusTrade(key).get_data("imports/hs", **query)
+        pd.testing.assert_frame_equal(frame, recorded)
+
+    async def replay() -> pd.DataFrame:
+        """This function replays the query with the async client."""
+        async with AsyncCensusTrade() as ct:
+            frame: pd.DataFrame = await ct.get_data("imports/hs", **query)
+        return frame
+
+    pd.testing.assert_frame_equal(asyncio.run(replay()), recorded)
+    with pytest.raises(SnapshotMiss) as info:
+        CensusTrade("another-made-up-key").get_data("exports/hs", **query)
+    assert "another-made-up-key" not in str(info.value)
+    assert _KEY not in caplog.text
+    assert "another-made-up-key" not in caplog.text
+
+    # Recording asks the API, so it still needs one.
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "record")
+    with pytest.raises(ValueError, match="CENSUS_API_KEY"):
+        CensusTrade().get_data("imports/hs", **query)
 
 
 def test_repeat_calls_always_hit_the_api(tmp_path: Path) -> None:

@@ -83,6 +83,7 @@ import httpx  # For the async client and its errors
 import pandas as pd  # For the result frames and the Excel writer
 import requests  # For the sync session and its errors
 from wrapkit.client import (  # Session, throttle, retries and key masking.
+    REPLAY_KEY,  # For the placeholder key of a replayed query
     AsyncBaseClient,  # For the async client base
     BaseClient,  # For the sync client base
 )
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
 
     import polars as pl  # For the polars return type
     from wrapkit.log import RedactFilter  # For the redaction filter type
+    from wrapkit.snapshot import Snapshot  # For the snapshot's type
 
 
 # A decoded response: rows (header first) for data queries, a dict for metadata.
@@ -375,6 +377,7 @@ class _CensusBase:
 
     # Set by wrapkit's base classes.
     _api_key: str | None
+    _snapshot: Snapshot | None
     _redact: ClassVar[RedactFilter]
 
     @property
@@ -473,13 +476,17 @@ class _CensusBase:
         try:
             payload: _Payload = resp.json()
         except ValueError:
-            body = resp.text.strip()[:300]
-            msg = _redact(
-                f"Census API returned a non-JSON response (often an invalid API key): {body}",
-                self._api_key,
-            )
-            raise RuntimeError(msg) from None
-        return payload
+            # Raised below, outside this block: the parser's error keeps the
+            # whole answer, which can quote the key, and would stay attached.
+            pass
+        else:
+            return payload
+        body = resp.text.strip()[:300]
+        msg = _redact(
+            f"Census API returned a non-JSON response (often an invalid API key): {body}",
+            self._api_key,
+        )
+        raise RuntimeError(msg)
 
     def _failure(self, exc: Exception) -> RuntimeError:
         """
@@ -500,13 +507,20 @@ class _CensusBase:
         """
         This method returns the ``key`` parameter, checking that a key is configured.
 
+        A client that replays a wrapkit snapshot sends nothing, so it needs no
+        key: without one it gets wrapkit's placeholder, which the snapshot
+        leaves out of a request's name like any key.
+
         Returns:
             list[tuple[str, str]]: A one-element list with the ``key`` pair.
 
         Raises:
-            ValueError: If no API key was configured.
+            ValueError: If no API key was configured and the query would be
+                sent to the API.
         """
         if not self.api_key:
+            if self._snapshot is not None and self._snapshot.replaying:
+                return [("key", REPLAY_KEY)]
             msg = (
                 "No Census API key configured. Pass api_key=... or set the "
                 f"{_ENV_KEY} environment variable. Register for a free key at "
