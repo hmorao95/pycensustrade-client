@@ -56,6 +56,8 @@ You need a free Census API key: register at
 carries the key in the request URL, so the wrapper removes it from every error
 message and from `urllib3`'s debug request logs. It is never written to disk.
 Replaying a recorded wrapkit snapshot (`WRAPKIT_SNAPSHOT=replay`) needs no key.
+Record one with wrapkit 0.11.3 or later: earlier versions store each answer as it
+came, so an error page that quoted your key would keep it.
 
 ## Installation
 

@@ -57,15 +57,23 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   updated without it, say) could say that the file held repeated rows and should
   be deleted. It now raises `SchemaChangeError`, which names the columns that
   differ, and no longer suggests an option that `update_csv` does not take.
+- An error status with an empty body is still read as "no rows", and `update_csv`
+  then changes nothing. A warning now says so, as it can be an outage.
 - Replaying a wrapkit snapshot no longer needs an API key, in Python, with the
-  async client and on the command line.
+  async client and on the command line. A request that the snapshot does not hold
+  is a short error on the command line, not a traceback.
 - The `RuntimeError` for an answer that is not JSON no longer keeps the parser's
   error as its context. That error holds the whole answer, which can quote the
   API key; no message or log showed it.
+- Error messages mask the key before they are cut at 300 characters (a key at the
+  cut was shown in part), also where the answer writes it as a URL does, and each
+  line of a key pasted with a line break.
 - `to_excel` writes the workbook beside the destination and moves it into place,
-  so a write that fails leaves an earlier file as it was. It used to lose it. A
-  frame with more rows than an Excel sheet holds raises `ValueError`, which names
-  `to_csv` and `to_parquet`.
+  so a write that fails leaves an earlier file as it was. It used to lose it. The
+  workbook has the access rights of its folder. A folder where files may be
+  changed but not created is now refused with `PermissionError`. A frame with more
+  rows than an Excel sheet holds raises `ValueError`, which names `to_csv` and
+  `to_parquet`.
 
 ### Changed
 

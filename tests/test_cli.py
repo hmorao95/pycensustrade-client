@@ -268,6 +268,24 @@ def test_update_csv_command_run_before_and_after_a_month_is_out(
     assert stored[names].drop_duplicates().to_numpy().tolist() == [["01", "0003"]]
 
 
+def test_a_request_that_was_not_recorded_is_a_short_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """This function checks that replaying a snapshot without the request says so, without a traceback."""
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT", "replay")
+    monkeypatch.setenv("WRAPKIT_SNAPSHOT_DIR", str(tmp_path))
+    words = ["x", "get-data", "imports/hs", "--start", "2024-01"]
+    monkeypatch.setattr(sys, "argv", words)
+    with pytest.raises(SystemExit) as info:
+        main()
+    assert info.value.code == 1
+    shown = capsys.readouterr().err
+    assert "Error: The snapshot" in shown
+    assert "Record the snapshot again" in shown
+    assert "Traceback" not in shown
+
+
 def test_configure_logging_rejects_unknown_level() -> None:
     """This function checks that a misspelled level is a clear error, not a silent default."""
     with pytest.raises(ValueError, match="log_level must be one of"):
