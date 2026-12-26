@@ -214,3 +214,117 @@ def test_a_header_without_time_from_an_earlier_version_is_replaced(
     assert stored[["time", "CTY_CODE", "I_COMMODITY"]].to_numpy().tolist() == [
         ["2024-01", "5520", "090111"]
     ]
+
+
+# --------------------------------------------------------------------------- #
+# The tidy shape with and without the classification level
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("first", "then", "way_out"),
+    [("HS6", None, "pass level as before (HS6)"), (None, "HS6", "leave out level")],
+)
+@pytest.mark.parametrize("start", ["2024-01", "2024-02"])
+def test_tidy_update_refuses_a_changed_level(
+    tmp_path: Path, first: str | None, then: str | None, way_out: str, start: str
+) -> None:
+    """This function checks that rows held with a level are not stored again without one, nor the reverse."""
+    path = tmp_path / "coffee.csv"
+    query: dict[str, Any] = {"commodity": "090111", "tidy": True}
+    client = _table_client([_record("2024-01")])
+    client.update_csv(path, "imports/hs", level=first, start="2024-01", **query)
+    before = path.read_bytes()
+    client = _table_client([_record(m) for m in _MONTHS])
+    # The month fetched need not be one of those held.
+    query |= {"start": start, "end": "2024-02"}
+    with pytest.raises(ValueError, match="090111") as info:
+        client.update_csv(path, "imports/hs", level=then, **query)
+    assert way_out in str(info.value)
+    assert path.read_bytes() == before
+    held = client.get_data(
+        "imports/hs", commodity="090111", level=first, start="2024-01", tidy=True
+    )
+    for existing in (path, held):
+        with pytest.raises(ValueError, match="commodity_level"):
+            client.new_observations(existing, "imports/hs", level=then, **query)
+    # The same level as before still works.
+    assert not client.update_csv(path, "imports/hs", level=first, **query).empty
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+@pytest.mark.parametrize("level", [None, "HS6"])
+@pytest.mark.parametrize("month", ["2024-01", "2024-03"])
+def test_tidy_file_stored_with_and_without_a_level_is_refused(
+    tmp_path: Path, level: str | None, month: str, *, overlap: bool
+) -> None:
+    """This function checks that a file earlier versions doubled is recognised, whatever is fetched next."""
+    client = _table_client([_record(m) for m in _MONTHS])
+    query: dict[str, Any] = {"commodity": "090111", "tidy": True}
+    without = client.get_data("imports/hs", start="2024-01", **query)
+    other = _MONTHS[0] if overlap else _MONTHS[1]
+    given = client.get_data("imports/hs", level="HS6", start=other, **query)
+    path = tmp_path / "coffee.csv"
+    pd.concat([without, given]).to_csv(path, index=False)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="with and without") as info:
+        client.update_csv(path, "imports/hs", level=level, start=month, **query)
+    assert "delete the file" in str(info.value)
+    assert path.read_bytes() == before
+
+
+def test_tidy_file_may_hold_series_with_and_series_without_a_level(
+    tmp_path: Path,
+) -> None:
+    """This function checks that only the level of the same series must stay the same."""
+    client = _table_client(
+        [_record("2024-01", c) for c in ("5520", "0003")]
+        + [_record("2024-01", I_COMMODITY="180100", E_COMMODITY="180100")]
+    )
+    path = tmp_path / "trade.csv"
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("imports/hs", {"commodity": "090111", "country": "5520", "level": "HS6"}),
+        ("imports/hs", {"commodity": "090111", "country": "0003"}),
+        ("imports/hs", {"commodity": "180100"}),
+        ("exports/hs", {"commodity": "090111", "country": "5520"}),
+    ]
+    for round_ in range(2):
+        for endpoint, query in calls:
+            added = client.update_csv(
+                path, endpoint, start="2024-01", tidy=True, **query
+            )
+            assert added.empty == bool(round_)
+
+
+def test_tidy_rows_without_a_commodity_code_may_differ_in_level(
+    tmp_path: Path,
+) -> None:
+    """This function checks that rows without a code are left alone: nothing says they are one series."""
+    client = _table_client([_record("2024-01")])
+    path = tmp_path / "totals.csv"
+    query: dict[str, Any] = {
+        "variables": "CTY_CODE,GEN_VAL_MO",
+        "start": "2024-01",
+        "tidy": True,
+    }
+    assert len(client.update_csv(path, "imports/hs", level="HS6", **query)) == 1
+    assert len(client.update_csv(path, "imports/hs", **query)) == 1
+
+
+@pytest.mark.parametrize("tidy", [False, True])
+def test_codes_keep_their_leading_zeros(tmp_path: Path, *, tidy: bool) -> None:
+    """This function checks that commodity, country, district and port codes survive a file and its update."""
+    codes = {"I_COMMODITY": "01", "CTY_CODE": "0003", "DISTRICT": "04", "PORT": "0101"}
+    client = _table_client([_record("2024-01", **codes)])
+    query: dict[str, Any] = {
+        "commodity": "01",
+        "country": "0003",
+        "predicates": {"DISTRICT": "04", "PORT": "0101"},
+        "start": "2024-01",
+        "tidy": tidy,
+    }
+    path = tmp_path / "codes.csv"
+    assert not client.update_csv(path, "imports/hs", **query).empty
+    names = ["commodity_code", "country_code", "district", "port"]
+    held = pd.read_csv(path, dtype=str)[names if tidy else [*codes]]
+    assert held.drop_duplicates().to_numpy().tolist() == [[*codes.values()]]
+    assert client.update_csv(path, "imports/hs", **query).empty
+    assert client.new_observations(path, "imports/hs", **query).empty

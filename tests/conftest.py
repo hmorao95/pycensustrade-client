@@ -168,17 +168,21 @@ class _FakeSession:
         )
 
 
-def _client(
-    routes: dict[tuple[str, str], _FakeResponse],
-) -> tuple[CensusTrade, _FakeSession]:
-    """This function builds a client wired to a fake session (no throttle)."""
-    session = _FakeSession(routes)
-    ct = CensusTrade(
+def _wired(session: _FakeSession) -> CensusTrade:
+    """This function builds a client that sends its requests to a fake session (no throttle)."""
+    return CensusTrade(
         api_key=_KEY,
         requests_per_second=None,
         session=session,  # type: ignore[arg-type]
     )
-    return ct, session
+
+
+def _client(
+    routes: dict[tuple[str, str], _FakeResponse],
+) -> tuple[CensusTrade, _FakeSession]:
+    """This function builds a client with canned answers, and returns its fake session too."""
+    session = _FakeSession(routes)
+    return _wired(session), session
 
 
 class _TableSession(_FakeSession):
@@ -238,11 +242,7 @@ def _record(month: str, country: str = "5520", **values: str) -> dict[str, str]:
 
 def _table_client(records: list[dict[str, str]]) -> CensusTrade:
     """This function builds a client that answers from ``records`` (see :class:`_TableSession`)."""
-    return CensusTrade(
-        api_key=_KEY,
-        requests_per_second=None,
-        session=_TableSession(records),  # type: ignore[arg-type]
-    )
+    return _wired(_TableSession(records))
 
 
 _DATA_ROUTES = {

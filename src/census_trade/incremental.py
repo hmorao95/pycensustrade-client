@@ -208,6 +208,99 @@ def _check_unique_keys(fresh: pd.DataFrame) -> None:
         raise ValueError(msg)
 
 
+def _series_levels(frame: pd.DataFrame, series: Sequence[str]) -> pd.DataFrame:
+    """
+    This function lists the classification levels that each series of a tidy frame is stored with.
+
+    Args:
+        frame (pd.DataFrame): Tidy rows.
+        series (Sequence[str]): The columns that identify a series: the row
+            key without ``date`` and ``commodity_level``.
+
+    Returns:
+        pd.DataFrame: One row per series and level: ``series`` (its key),
+        ``code`` and ``level`` (``""`` where the row has none). Rows without a
+        commodity code are left out, as nothing tells whether two of them are
+        the same series.
+    """
+    rows = frame[[*series, "commodity_level"]].drop_duplicates()
+    code = rows["commodity_code"].astype("string").str.strip().fillna("")
+    level = rows["commodity_level"].astype("string").str.strip().fillna("")
+    out = pd.DataFrame(
+        {"series": _row_keys(rows, series), "code": code, "level": level}
+    )
+    return out[(code != "").to_numpy()]
+
+
+def _check_levels(held: pd.DataFrame, fresh: pd.DataFrame, name: str) -> None:
+    """
+    This function refuses tidy rows of one series with and without its classification level.
+
+    The API returns ``COMM_LVL`` only when it is a filter (``level``) or a
+    requested variable. The tidy shape keeps the column either way, blank when
+    the query did not have it, so the same observation fetched once with and
+    once without it has two keys and would be stored twice.
+
+    Args:
+        held (pd.DataFrame): The rows held.
+        fresh (pd.DataFrame): The rows just fetched.
+        name (str): What the message calls the rows held.
+
+    Raises:
+        ValueError: If a series held has its level in some rows only, or if
+            the fetched rows of a series have one and the held ones do not, or
+            the reverse.
+    """
+    key = _row_key_columns(fresh)
+    if not (_is_tidy(held) and _is_tidy(fresh) and set(key) <= set(held.columns)):
+        return
+    series = [c for c in key if c not in {"date", "commodity_level"}]
+    stored, asked = _series_levels(held, series), _series_levels(fresh, series)
+    given = stored[stored["level"] != ""]
+    blank = stored[stored["level"] == ""]
+    mixed = given[given["series"].isin(blank["series"])]
+    if not mixed.empty:
+        msg = (
+            f"{name} holds commodity {_some(mixed['code'])} both with and without "
+            "a commodity_level, left by updates once with and once without level, "
+            "so it can hold the same observation twice. Fetch the whole period "
+            "again with the same level on every run (for a CSV: delete the file "
+            "and run update_csv)"
+        )
+        raise ValueError(msg)
+    lost = given[given["series"].isin(asked.loc[asked["level"] == "", "series"])]
+    gained = asked[(asked["level"] != "") & asked["series"].isin(blank["series"])]
+    if not lost.empty:
+        msg = (
+            f"{name} holds commodity {_some(lost['code'])} with a commodity_level "
+            "and the rows just fetched have none, so each observation would be "
+            f"held twice; pass level as before ({_some(lost['level'])})"
+        )
+        raise ValueError(msg)
+    if not gained.empty:
+        msg = (
+            f"{name} holds commodity {_some(gained['code'])} without a "
+            "commodity_level and the rows just fetched have one "
+            f"({_some(gained['level'])}), so each observation would be held "
+            "twice; leave out level (and COMM_LVL in variables), as before"
+        )
+        raise ValueError(msg)
+
+
+def _some(values: pd.Series) -> str:
+    """
+    This function names the first few distinct values of a column for a message.
+
+    Args:
+        values (pd.Series): Text values.
+
+    Returns:
+        str: Up to three of them, with ``...`` when there are more.
+    """
+    names = [str(v) for v in values.unique()]
+    return ", ".join([*names[:3], *(["..."] if names[3:] else [])])
+
+
 def _check_stored(path: Path, fresh: pd.DataFrame) -> None:
     """
     This function refuses a stored CSV that the fetched rows cannot update.
@@ -228,7 +321,8 @@ def _check_stored(path: Path, fresh: pd.DataFrame) -> None:
 
     Raises:
         SchemaChangeError: If the file has other columns than ``fresh``.
-        ValueError: If two stored rows share a key.
+        ValueError: If two stored rows share a key, or as
+            :func:`_check_levels` does.
     """
     if not _holds_rows(path):
         return
@@ -249,6 +343,7 @@ def _check_stored(path: Path, fresh: pd.DataFrame) -> None:
             "it was made with, or write to another file."
         )
         raise SchemaChangeError(msg)
+    _check_levels(stored, fresh, str(path))
     keys = _row_key_columns(fresh)
     repeated = int(_row_keys(stored, keys).duplicated().sum())
     if repeated:

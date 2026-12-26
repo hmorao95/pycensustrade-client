@@ -92,6 +92,7 @@ from wrapkit.log import package_logger  # For the package logger
 
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from census_trade.incremental import (
+    _check_levels,  # For refusing rows of a series held with another level
     _check_shape,  # For refusing a stored CSV in the other shape
     _check_stored,  # For refusing a file these rows cannot update
     _check_unique_keys,  # For refusing rows that share a key
@@ -1084,6 +1085,8 @@ class CensusTrade(_CensusBase, BaseClient):
         fresh = self._get_frame(endpoint, **kwargs)
         _check_unique_keys(fresh)
         held = _coerce_existing(existing, fresh)
+        name = "existing" if isinstance(existing, pd.DataFrame) else str(existing)
+        _check_levels(held, fresh, name)
         new = _select_new(fresh, held, include_revisions=include_revisions)
         _log.info(
             "%s: %d new/revised rows versus the existing extract", endpoint, len(new)
