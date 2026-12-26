@@ -45,7 +45,7 @@ def _is_tidy(frame: pd.DataFrame) -> bool:
 
 def _is_flag(column: object) -> bool:
     """
-    This function tells whether a column flags a measure (``GEN_QY1_MO_FLAG``, a true zero).
+    This function tells whether a column flags a measure (``GEN_QY1_MO_FLAG``: ``M`` for missing).
 
     Args:
         column (object): A column name, in either shape's spelling.

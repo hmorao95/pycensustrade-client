@@ -106,6 +106,8 @@ from census_trade.incremental import (
 )
 from census_trade.parsing import (
     _as_polars,  # For the polars conversion
+    _blank_missing_quantities,  # For quantities the API marks as missing
+    _quantity_flags,  # For the flags that mark them
     _rows_to_frame,  # For turning payloads into frames
     _tidy,  # For converting numbers and parsing dates
 )
@@ -171,6 +173,9 @@ _DEFAULT_EXPORT_VARIABLES = (
 # Quantity fields exist on the HS endpoints only.
 _HS_IMPORT_EXTRA = ("GEN_QY1_MO", "UNIT_QY1")
 _HS_EXPORT_EXTRA = ("QTY_1_MO", "UNIT_QY1")
+
+# The most variables one query may name (the API's query limits page).
+_MAX_VARIABLES = 50
 
 # The file suffixes CensusTrade.to_excel writes (with openpyxl); pandas has no
 # writer for the others, so they raise as they did before.
@@ -314,13 +319,17 @@ class _Plan(NamedTuple):
 
     Attributes:
         name (str): The validated endpoint.
-        wanted (list[str]): The requested variables.
+        wanted (list[str]): The variables the caller asked for (or the
+            defaults), the columns of the result.
+        flags (list[str]): The missing-value flags requested besides them,
+            read and then dropped.
         spans (list[str]): The ``time`` predicate of each yearly request.
         requests (list[list[tuple[str, str]]]): Each request's parameters.
     """
 
     name: str
     wanted: list[str]
+    flags: list[str]
     spans: list[str]
     requests: list[list[tuple[str, str]]]
 
@@ -621,8 +630,8 @@ class _CensusBase:
                 :meth:`CensusTrade.get_data`.
 
         Returns:
-            _Plan: The endpoint, the requested variables, the time spans and
-            each span's parameters.
+            _Plan: The endpoint, the requested variables, the flags of their
+            quantities, the time spans and each span's parameters.
         """
         name = self._check_endpoint(endpoint)
         if variables is None:
@@ -640,11 +649,46 @@ class _CensusBase:
             filters.append(("CTY_CODE", str(country)))
         filters += [(k, str(v)) for k, v in (predicates or {}).items()]
         spans = _time_chunks(start, end or start)
+        flags = self._extra_flags(name, wanted, [k for k, _ in filters])
+        get = ",".join([*wanted, *flags])
         requests_ = [
-            [("get", ",".join(wanted)), *filters, ("time", span), *self._key_params()]
+            [("get", get), *filters, ("time", span), *self._key_params()]
             for span in spans
         ]
-        return _Plan(name, wanted, spans, requests_)
+        return _Plan(name, wanted, flags, spans, requests_)
+
+    @staticmethod
+    def _extra_flags(
+        name: str, wanted: Sequence[str], predicates: Sequence[str]
+    ) -> list[str]:
+        """
+        This method lists the missing-value flags to request with a query's quantities.
+
+        The API sends ``0`` for a quantity it does not have, and only the
+        quantity's flag tells that from a true zero.
+
+        Args:
+            name (str): The validated endpoint.
+            wanted (Sequence[str]): The requested variables.
+            predicates (Sequence[str]): The names of the filters, which the
+                API returns as well.
+
+        Returns:
+            list[str]: The flags that the query does not name itself, as many
+            as the API's limit of variables leaves room for.
+        """
+        named = {*wanted, *predicates}
+        flags = [f for f in _quantity_flags(wanted) if f not in named]
+        room = max(0, _MAX_VARIABLES - len(wanted))
+        if flags[room:]:
+            _log.warning(
+                "%s: a query takes %d variables, so %s cannot be checked for "
+                "missing values: a 0 in it may stand for one; request fewer variables",
+                name,
+                _MAX_VARIABLES,
+                ", ".join(f.removesuffix("_FLAG") for f in flags[room:]),
+            )
+        return flags[:room]
 
     @staticmethod
     def _assemble(
@@ -688,7 +732,8 @@ class _CensusBase:
             columns = dict.fromkeys(["date", *plan.wanted, *predicates])
             frame = pd.DataFrame(columns=list(columns))
         else:
-            frame = _tidy(pd.concat(frames, ignore_index=True))
+            stacked = pd.concat(frames, ignore_index=True)
+            frame = _tidy(_blank_missing_quantities(stacked, plan.flags))
             if countries_only:
                 frame = drop_aggregates(frame)
         _log.info(

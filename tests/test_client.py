@@ -26,6 +26,8 @@ from tests.conftest import (
     _client,  # For a client on the fake API
     _FakeResponse,  # For canned answers
     _FakeSession,  # For an empty fake session
+    _record,  # For made-up records
+    _table_client,  # For a client that answers from records, like the API
 )
 
 if TYPE_CHECKING:
@@ -134,6 +136,96 @@ def test_no_rows_gives_an_empty_frame(tmp_path: Path) -> None:
     frame = ct.get_data("imports/hs", variables=["GEN_VAL_MO"], start="2020-01")
     assert frame.empty
     assert list(frame.columns) == ["date", "GEN_VAL_MO", "time"]
+
+
+# The first quantity of each HS endpoint, with its value and commodity columns.
+_QUANTITIES = [
+    ("imports/hs", "GEN_QY1_MO", "GEN_VAL_MO"),
+    ("exports/hs", "QTY_1_MO", "ALL_VAL_MO"),
+]
+
+
+@pytest.mark.parametrize(("endpoint", "quantity", "value"), _QUANTITIES)
+def test_a_quantity_marked_missing_is_not_zero(
+    endpoint: str, quantity: str, value: str
+) -> None:
+    """This function checks that the API's 0 is a missing quantity with flag M and zero without it."""
+    flag = f"{quantity}_FLAG"
+    client = _table_client(
+        [
+            _record("2024-01"),
+            _record("2024-02", **{quantity: "0", flag: "M"}),
+            _record("2024-03", **{quantity: "0"}),
+        ]
+    )
+    wide = client.get_data(endpoint, start="2024-01", end="2024-03")
+    assert wide[quantity].isna().tolist() == [False, True, False]
+    assert wide[quantity].dropna().tolist() == [250, 0]
+    assert wide[value].tolist() == [1000, 1000, 1000]
+    assert wide["UNIT_QY1"].tolist() == ["KG", "KG", "KG"]
+    # The flag is asked for without being added to the columns.
+    assert not [c for c in wide.columns if "FLAG" in c]
+    long = client.get_data(endpoint, start="2024-01", end="2024-03", tidy=True)
+    assert not [c for c in long.columns if "flag" in c]
+    held = long[long["variable"] == quantity].set_index("date")["value"]
+    assert held.isna().tolist() == [False, True, False]
+    assert held.dropna().tolist() == [250.0, 0.0]
+    assert long.loc[long["variable"] == value, "value"].tolist() == [1000.0] * 3
+
+
+@pytest.mark.parametrize("how", ["variable", "predicate"])
+def test_a_requested_flag_stays_beside_the_missing_quantity(how: str) -> None:
+    """This function checks that a flag the caller names is returned, once, with the quantity missing."""
+    client = _table_client([_record("2024-01", GEN_QY1_MO="0", GEN_QY1_MO_FLAG="M")])
+    wanted = ["CTY_CODE", "GEN_QY1_MO"]
+    frame = client.get_data(
+        "imports/hs",
+        variables=[*wanted, "GEN_QY1_MO_FLAG"] if how == "variable" else wanted,
+        predicates={"GEN_QY1_MO_FLAG": "M"} if how == "predicate" else None,
+        start="2024-01",
+    )
+    assert list(frame.columns) == ["date", *wanted, "GEN_QY1_MO_FLAG", "time"]
+    assert frame["GEN_QY1_MO"].isna().all()
+    assert frame["GEN_QY1_MO_FLAG"].tolist() == ["M"]
+
+
+def test_every_quantity_is_requested_with_its_flag() -> None:
+    """This function checks which flags are requested: one for each quantity, none for other measures."""
+    ct, session = _client({})
+    ct.get_data(
+        "imports/hs",
+        variables="GEN_QY1_MO,CON_QY2_YR,CON_QY2_YR_FLAG,UNIT_QY1,GEN_VAL_MO,VES_WGT_MO",
+        start="2024",
+    )
+    ct.get_data("exports/hs", variables=["QTY_1_YR", "QTY_2_MO"], start="2024")
+    ct.get_data("imports/naics", start="2024")
+    asked = [
+        [v for v in dict(p)["get"].split(",") if v.endswith("_FLAG")]
+        for _, p in session.calls
+    ]
+    assert asked == [
+        ["CON_QY2_YR_FLAG", "GEN_QY1_MO_FLAG"],
+        ["QTY_1_YR_FLAG", "QTY_2_MO_FLAG"],
+        [],
+    ]
+
+
+def test_flags_stay_within_the_variable_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """This function checks that a list near the API's 50 variables is still sent, with a warning."""
+    ct, session = _client({})
+    others = [f"X{n}" for n in range(47)]
+    ct.get_data("exports/hs", variables=[*others, "QTY_1_MO", "QTY_2_MO"], start="2024")
+    sent = dict(session.calls[0][1])["get"].split(",")
+    assert len(sent) == 50
+    assert sent[-1] == "QTY_1_MO_FLAG"
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "QTY_2_MO" in warnings[0]
+    assert "QTY_1_MO" not in warnings[0]
+    ct.get_data("exports/hs", variables=[*others, *"ABCD", "QTY_1_MO"], start="2024")
+    assert len(dict(session.calls[1][1])["get"].split(",")) == 52
 
 
 def test_missing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

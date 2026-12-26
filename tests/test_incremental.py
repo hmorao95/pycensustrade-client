@@ -328,3 +328,37 @@ def test_codes_keep_their_leading_zeros(tmp_path: Path, *, tidy: bool) -> None:
     assert held.drop_duplicates().to_numpy().tolist() == [[*codes.values()]]
     assert client.update_csv(path, "imports/hs", **query).empty
     assert client.new_observations(path, "imports/hs", **query).empty
+
+
+# --------------------------------------------------------------------------- #
+# Quantities marked missing
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("tidy", [False, True])
+def test_a_stored_zero_that_stands_for_a_missing_quantity_is_corrected(
+    tmp_path: Path, *, tidy: bool
+) -> None:
+    """This function checks that new_observations finds the zeros of an earlier version and update_csv corrects them."""
+    records = [_record("2024-01"), *(_record(m, GEN_QY1_MO="0") for m in _MONTHS[1:])]
+    records.append(_record("2024-03", GEN_QY1_MO="0"))
+    path = tmp_path / "coffee.csv"
+    query: dict[str, Any] = {"start": "2024-01", "end": "2024-03", "tidy": tidy}
+    # What an earlier version stored: the zeros of both months, without a sign.
+    _table_client(records).update_csv(path, "imports/hs", **query)
+    client = _table_client(
+        [records[0], records[1] | {"GEN_QY1_MO_FLAG": "M"}, records[2]]
+    )
+    measure = "value" if tidy else "GEN_QY1_MO"
+    for change in (
+        client.new_observations(path, "imports/hs", **query),
+        client.update_csv(path, "imports/hs", **query),
+    ):
+        assert change["date"].astype(str).tolist() == ["2024-02-01"]
+        assert change[measure].isna().all()
+    stored = pd.read_csv(path)
+    if tidy:
+        stored = stored[stored["variable"] == "GEN_QY1_MO"]
+    assert stored[measure].isna().tolist() == [False, True, False]
+    assert stored[measure].dropna().tolist() == [250, 0]
+    before = path.read_bytes()
+    assert client.update_csv(path, "imports/hs", **query).empty
+    assert path.read_bytes() == before
