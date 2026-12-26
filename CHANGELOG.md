@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Files to correct or fetch again
 
 - **Quantities.** Any file made by an earlier version with `GEN_QY1_MO`,
@@ -457,7 +459,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
   logged, written to disk or used in a cache filename, and it is removed from
   every error message, since the Census API carries it in the request URL.
 
-[Unreleased]: https://github.com/hmorao95/pycensustrade-client/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/hmorao95/pycensustrade-client/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/hmorao95/pycensustrade-client/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/hmorao95/pycensustrade-client/compare/v0.3.1...v0.3.2
