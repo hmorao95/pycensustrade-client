@@ -35,7 +35,7 @@ from census_trade.transforms import (
 )
 
 # Keep in sync with [project.version] in pyproject.toml and CITATION.cff.
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "RATE_LIMIT",

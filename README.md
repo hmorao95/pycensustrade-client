@@ -420,7 +420,7 @@ it if needed). Python 3.12 is the minimum supported version.
 
 If you use this package, please cite it (see `CITATION.cff`):
 
-> Morão, H. (2026). *pycensustrade-client* (version 0.4.0). https://github.com/hmorao95/pycensustrade-client
+> Morão, H. (2026). *pycensustrade-client* (version 0.5.0). https://github.com/hmorao95/pycensustrade-client
 
 ## Data and terms
 
