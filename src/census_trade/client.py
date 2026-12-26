@@ -69,6 +69,7 @@ from __future__ import annotations  # For postponed evaluation of annotations
 
 import asyncio  # For running the yearly requests concurrently
 import os  # For the CENSUS_API_KEY fallback
+import tempfile  # For writing a workbook beside its destination
 from pathlib import Path  # For the output file paths
 from typing import (
     TYPE_CHECKING,  # For imports needed only by the type checker
@@ -182,6 +183,8 @@ _MAX_VARIABLES = 50
 # The file suffixes CensusTrade.to_excel writes (with openpyxl); pandas has no
 # writer for the others, so they raise as they did before.
 _EXCEL_SUFFIXES = frozenset({"xlsx", "xlsm"})
+# Rows of an Excel sheet, header included.
+_EXCEL_ROWS = 1_048_576
 
 # Concurrent requests an AsyncCensusTrade makes by default.
 _MAX_CONCURRENCY = 4
@@ -292,13 +295,19 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     the text it came from. The sheet keeps pandas' default name (``Sheet1``)
     and no index, as before.
 
+    The workbook is written in a temporary folder beside ``path`` and moved
+    over it when complete, so a write that fails leaves an earlier file as it
+    was.
+
     Args:
         frame (pd.DataFrame): The data.
         path (Path): The destination ``.xlsx`` (or ``.xlsm``) file.
 
     Raises:
         ValueError: If the file name does not end in ``.xlsx`` or ``.xlsm``,
-            the message pandas gives when it has no Excel engine for a suffix.
+            the message pandas gives when it has no Excel engine for a suffix,
+            or if ``frame`` has more rows than a sheet holds.
+        OSError: If the folder of ``path`` does not exist.
     """
     # pandas picks an engine from the suffix and refuses others (".xls",
     # ".csv"); a fixed engine would write those as xlsx, so refuse them here.
@@ -306,13 +315,24 @@ def _write_excel(frame: pd.DataFrame, path: Path) -> None:
     if ext not in _EXCEL_SUFFIXES:
         msg = f"No engine for filetype: '{ext}'"
         raise ValueError(msg)
-    with pd.ExcelWriter(path, engine="openpyxl") as writer:
-        frame.to_excel(writer, index=False)
-        for sheet in writer.sheets.values():
-            for row in sheet.iter_rows():
+    if len(frame) >= _EXCEL_ROWS:
+        msg = (
+            f"An Excel sheet holds {_EXCEL_ROWS - 1:,} rows below its header, not "
+            f"{len(frame):,}; use to_csv or to_parquet"
+        )
+        raise ValueError(msg)
+    if not path.parent.is_dir():
+        msg = f"Cannot save file into a non-existent directory: '{path.parent}'"
+        raise OSError(msg)
+    with tempfile.TemporaryDirectory(prefix=".census_trade-", dir=path.parent) as tmp:
+        whole = Path(tmp) / path.name
+        with pd.ExcelWriter(whole, engine="openpyxl") as writer:
+            frame.to_excel(writer, index=False, sheet_name="Sheet1")
+            for row in writer.sheets["Sheet1"].iter_rows():
                 for cell in row:
                     if cell.data_type == "f":
                         cell.data_type = "s"
+        whole.replace(path)
 
 
 class _Plan(NamedTuple):

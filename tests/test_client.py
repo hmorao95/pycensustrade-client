@@ -21,11 +21,18 @@ import pandas as pd  # For timestamps, dtype checks and frame comparison
 import pytest  # For monkeypatching, log capture and raises
 import requests  # For a real session and connection errors
 from openpyxl import load_workbook  # For reading back the Excel workbook
+from openpyxl.utils.exceptions import (
+    IllegalCharacterError,  # For a value Excel cannot hold
+)
 from requests.adapters import BaseAdapter  # For answering a real session
 from wrapkit.snapshot import SnapshotMiss  # For a request that was not recorded
 
 from census_trade import AsyncCensusTrade, CensusTrade  # For the clients under test
-from census_trade.client import _USER_AGENT, _redact  # For the User-Agent and redaction
+from census_trade.client import (
+    _USER_AGENT,  # For the package User-Agent
+    _redact,  # For the redaction of a message
+    _write_excel,  # For writing a workbook from a frame
+)
 from census_trade.endpoints import _ENDPOINTS  # For the endpoint table
 from tests.conftest import (
     _DATA_ROUTES,  # For the canned data routes
@@ -507,6 +514,29 @@ def test_to_excel_keeps_formula_text_as_text(
     assert (header.value, header.data_type) == ("CTY_NAME", "s")
     assert (value.value, value.data_type) == (payload, "s")
     assert (text.value, text.data_type) == ("=1+1", "s")
+
+
+def test_a_failed_excel_write_keeps_the_earlier_workbook(tmp_path: Path) -> None:
+    """This function checks that a value Excel cannot hold leaves the complete file of the same name as it was."""
+    path = tmp_path / "coffee.xlsx"
+    _table_client([_record("2024-01")]).to_excel(path, "imports/hs", start="2024-01")
+    before = path.read_bytes()
+    broken = _table_client([_record("2024-01", CTY_NAME="VIET\x01NAM")])
+    with pytest.raises(IllegalCharacterError):
+        broken.to_excel(path, "imports/hs", start="2024-01")
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_to_excel_refuses_more_rows_than_a_sheet_holds(tmp_path: Path) -> None:
+    """This function checks that a frame too long for a sheet is refused, naming the formats that take it."""
+    path = tmp_path / "long.xlsx"
+    path.write_bytes(b"earlier")
+    with pytest.raises(ValueError, match=r"1,048,575 rows.*to_csv or to_parquet"):
+        _write_excel(pd.DataFrame(index=range(1_048_576)), path)
+    assert path.read_bytes() == b"earlier"
+    with pytest.raises(OSError, match="non-existent directory"):
+        _write_excel(pd.DataFrame({"a": [1]}), tmp_path / "none" / "x.xlsx")
 
 
 @pytest.mark.parametrize("name", ["x.xls", "x.csv", "x"])
