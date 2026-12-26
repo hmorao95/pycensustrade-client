@@ -171,7 +171,6 @@ def test_exhausted_retries_raise_the_original_error(slept: list[float]) -> None:
     [
         (429, "7", 7.0),
         (503, "2.5", 2.5),
-        (429, "0", 0.0),
         (429, "120", 120.0),  # waited out in full up to 120s
         (429, "Wed, 21 Oct 2026 07:28:00 GMT", 1.0),  # HTTP-date: backoff instead
         (429, "nan", 1.0),
@@ -184,6 +183,14 @@ def test_retry_after(slept: list[float], status: int, header: str, wait: float) 
     ct.get_data("imports/hs", start="2024-01")
     assert session.calls == 2
     assert slept == [wait]
+
+
+def test_retry_after_zero_is_retried_soon(slept: list[float]) -> None:
+    """This function checks that Retry-After: 0 is retried at once or, from wrapkit 0.11.10 on, after the first backoff."""
+    ct, session = _sync((429, "0"))
+    ct.get_data("imports/hs", start="2024-01")
+    assert session.calls == 2
+    assert slept in ([0.0], [1.0])
 
 
 @pytest.mark.parametrize("status", [429, 503])
