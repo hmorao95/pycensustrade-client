@@ -42,8 +42,11 @@ coffee = add_freight_metrics(coffee)
 ## Data and terms
 
 The MIT License covers this code only, not the data. The data come from the U.S.
-Census Bureau under its
-[API terms of service](https://www.census.gov/data/developers/about/terms-of-service.html);
+Census Bureau, whose
+[catalogue](https://api.census.gov/data/timeseries/intltrade.json) lists them
+under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). Use of the
+API falls under its
+[terms of service](https://www.census.gov/data/developers/about/terms-of-service.html);
 see the README section "Data and terms" for the conditions and the citation
 format.
 

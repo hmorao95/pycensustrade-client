@@ -443,8 +443,12 @@ Use of the API falls under the Census Bureau's
   household or business;
 - the Census Bureau may limit or block use of the API.
 
-The terms state no licence or copyright for the data. Cite the data in the
-Census Bureau's [format](https://www.census.gov/about/policies/citation.html):
+The terms name no licence for the data, but the Census Bureau's catalogue does: it
+lists every international trade dataset of the API under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), a public domain
+dedication (the `license` field of
+[intltrade.json](https://api.census.gov/data/timeseries/intltrade.json), read
+27 December 2026). Cite the data in the Census Bureau's [format](https://www.census.gov/about/policies/citation.html):
 
 > U.S. Census Bureau, "<dataset title>", <vintage>, <API base URL>, accessed on
 > <date>.

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Documentation
+
+- The README and the docs name the licence of the data: the Census Bureau's
+  catalogue lists the international trade datasets under CC0 1.0.
+
 ## [0.5.0] - 2026-12-26
 
 ### Files to correct or fetch again
